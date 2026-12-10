@@ -1,0 +1,757 @@
+"""Unit tests for core Bing Rewards Assistant modules."""
+
+from __future__ import annotations
+
+import logging
+import sys
+from datetime import datetime
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from src.config import AppConfig, load_config, save_config  # noqa: E402
+from src.mobile_rewards import (  # noqa: E402
+    build_mobile_oauth_authorize_url,
+    extract_oauth_code_from_url,
+    parse_dapi_me_progress,
+)
+from src.pc_search import build_edge_launch_args, parse_pc_points_from_userinfo  # noqa: E402
+from src.query_provider import QueryProvider, clean_query_phrase  # noqa: E402
+from src.scheduler import DailyScheduler, pick_random_time_in_window, time_in_window  # noqa: E402
+from src.state_store import StateStore  # noqa: E402
+from src.token_store import OAuthTokenData, TokenStore  # noqa: E402
+
+
+def test_config_roundtrip_and_validation(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "config.json"
+    cfg = AppConfig(
+        cooldown_min_minutes=5,
+        cooldown_max_minutes=8,
+        stagnant_threshold=2,
+        bypass_proxy=True,
+        custom_keywords=["  苏州园林  ", "", "Python 教程"],
+    )
+    save_config(cfg, cfg_path)
+    loaded = load_config(cfg_path)
+    assert loaded.cooldown_min_minutes == 5
+    assert loaded.cooldown_max_minutes == 8
+    assert loaded.bypass_proxy is True
+    assert loaded.custom_keywords == ["苏州园林", "Python 教程"]
+
+    # Validation clamps invalid ranges cleanly
+    loaded.cooldown_min_minutes = 9
+    loaded.cooldown_max_minutes = 3
+    loaded.validate()
+    assert loaded.cooldown_max_minutes == 9
+
+
+def test_dpapi_token_store_roundtrip(tmp_path: Path) -> None:
+    token_file = tmp_path / "oauth_token.bin"
+    store = TokenStore(token_file)
+    assert not store.exists()
+
+    orig = OAuthTokenData(
+        access_token="access-secret-123",
+        refresh_token="refresh-secret-456",
+        expires_at=9999999999.0,
+    )
+    store.save(orig)
+    assert store.exists()
+    # Ensure ciphertext on disk is NOT plaintext JSON
+    raw_bytes = token_file.read_bytes()
+    assert b"refresh-secret-456" not in raw_bytes
+
+    restored = store.load()
+    assert restored is not None
+    assert restored.access_token == "access-secret-123"
+    assert restored.refresh_token == "refresh-secret-456"
+    assert restored.is_access_valid()
+
+
+def test_state_store_dedup_and_daily_resume(tmp_path: Path) -> None:
+    db_path = tmp_path / "state.db"
+    store = StateStore(db_path)
+
+    store.record_query("苏州园林推荐路线")
+    store.record_query("番茄炒蛋做法")
+    recent = store.get_recent_queries(days=30)
+    assert "苏州园林推荐路线" in recent
+    assert "番茄炒蛋做法" in recent
+
+    daily = store.get_daily_state("2026-12-09")
+    daily.pc_points = 36
+    daily.pc_searches_done = 12
+    daily.mobile_checkin_done = True
+    daily.mobile_read_count = 7
+    daily.mobile_read_points = 21
+    daily.cooldown_until = 123456.0
+    store.save_daily_state(daily)
+
+    reloaded = store.get_daily_state("2026-12-09")
+    assert reloaded.pc_points == 36
+    assert reloaded.pc_searches_done == 12
+    assert reloaded.mobile_checkin_done is True
+    assert reloaded.mobile_read_count == 7
+    assert reloaded.cooldown_until == 123456.0
+
+
+def test_clean_query_phrase_and_provider_dedup(tmp_path: Path) -> None:
+    assert clean_query_phrase("“请4休9”要来了！") is None or len(clean_query_phrase("“请4休9”要来了！") or "") <= 12
+    p1 = clean_query_phrase("女孩恋爱三年分手遭遇“仅退款”，别让算计绑架了亲密关系")
+    assert p1 is not None
+    assert 4 <= len(p1.replace(" ", "")) <= 12
+    assert "“" not in p1 and "，" not in p1
+
+    p2 = clean_query_phrase("学者：中美不出事世界才能做大事")
+    assert p2 is not None
+    assert not p2.startswith("学者")
+    assert 4 <= len(p2.replace(" ", "")) <= 12
+
+    assert clean_query_phrase("12345678") is None
+    assert clean_query_phrase("短") is None
+
+    store = StateStore(tmp_path / "state.db")
+    logger = logging.getLogger("test_qp")
+    qp = QueryProvider(store, logger, bypass_proxy=True)
+    # Force fallback only by mocking refresh_hot_queries
+    qp.refresh_hot_queries = lambda force=False: ["天气回暖养花技巧", "清明上河图朝代"]  # type: ignore[method-assign]
+    q1 = qp.next_query()
+    store.record_query(q1)
+    q2 = qp.next_query()
+    assert q1 != q2
+
+
+def test_mobile_oauth_and_dapi_parsing() -> None:
+    url = build_mobile_oauth_authorize_url()
+    assert "0000000040170455" in url
+    assert "prod.rewardsplatform.microsoft.com" in url
+
+    code = extract_oauth_code_from_url(
+        "https://login.live.com/oauth20_desktop.srf?code=M.C512_BAY.2.U.abc-123&lc=2052"
+    )
+    assert code == "M.C512_BAY.2.U.abc-123"
+    assert extract_oauth_code_from_url("https://cn.bing.com/?q=test") is None
+
+    sample_dapi = {
+        "response": {
+            "balance": 8420,
+            "country": "cn",
+            "counters": {
+                "DailyCheckIn_Sapphire20261209": "1;0;50;0;2026-12-09T03:51:04+00:00;2026-12-09T03:51:04+00:00;2026-12-09T03:51:04+00:00;7"
+            },
+            "promotions": [
+                {
+                    "name": "Gamification_Sapphire_DailyCheckIn_Promotion",
+                    "attributes": {"complete": "False", "progress": "3", "max": "11760", "type": "checkin"},
+                },
+                {
+                    "name": "WW_NewLevel3_search_PC",
+                    "attributes": {
+                        "AnswerScenario.Tag": "PCSearch",
+                        "type": "search",
+                        "progress": "60",
+                        "max": "60",
+                        "complete": "True",
+                    },
+                },
+                {
+                    "name": "ENUS_readarticle3_30points_Default",
+                    "attributes": {
+                        "offerid": "ENUS_readarticle3_30points",
+                        "type": "msnreadearn",
+                        "progress": "18",
+                        "max": "30",
+                    },
+                },
+                {
+                    "name": "Gamification_DailySet_ZHCN_20261209_Child1",
+                    "attributes": {
+                        "daily_set_date": "12/09/2026",
+                        "offerid": "Gamification_DailySet_ZHCN_20261209_Child1",
+                        "title": "Upcoming live music events",
+                        "type": "urlreward",
+                        "progress": "10",
+                        "max": "10",
+                        "complete": "True",
+                        "destination": "https://www.bing.com/search?q=Concerts",
+                    },
+                },
+                {
+                    "name": "Gamification_DailySet_ZHCN_20261209_Child2",
+                    "attributes": {
+                        "daily_set_date": "12/09/2026",
+                        "offerid": "Gamification_DailySet_ZHCN_20261209_Child2",
+                        "title": "Brisbane Warm River Sunny",
+                        "type": "urlreward",
+                        "progress": "0",
+                        "max": "10",
+                        "complete": "False",
+                        "destination": "https://www.bing.com/search?q=Brisbane",
+                    },
+                },
+                {
+                    "name": "Gamification_DailySet_ZHCN_20261210_Child1",
+                    "attributes": {
+                        "daily_set_date": "12/10/2026",
+                        "offerid": "Gamification_DailySet_ZHCN_20261210_Child1",
+                        "title": "Tomorrow Card",
+                        "type": "urlreward",
+                        "progress": "0",
+                        "max": "10",
+                        "complete": "False",
+                    },
+                },
+            ],
+        }
+    }
+    prog = parse_dapi_me_progress(sample_dapi, today_yyyymmdd="20261209")
+    assert prog.balance == 8420
+    assert prog.country == "CN"
+    assert prog.checkin_done is True
+    assert prog.checkin_streak == 7
+    assert prog.checkin_points_today == 50
+    assert prog.read_points == 18
+    assert prog.read_max_points == 30
+    assert prog.read_count == 6
+    assert prog.read_offer_id == "ENUS_readarticle3_30points"
+    assert prog.pc_points == 60
+    assert prog.pc_max_points == 60
+    assert prog.daily_set_total_count == 2
+    assert prog.daily_set_done_count == 1
+    assert prog.daily_set_points == 10
+    assert prog.daily_set_max_points == 20
+
+
+def test_pc_points_parsing_and_lockscreen_flags() -> None:
+    sample_userinfo = {
+        "dashboard": {
+            "userStatus": {
+                "availablePoints": 9000,
+                "counters": {
+                    "pcSearch": [
+                        {"pointProgress": 33, "pointMax": 60},
+                    ]
+                },
+            }
+        }
+    }
+    res = parse_pc_points_from_userinfo(sample_userinfo)
+    assert res.verified_from_api is True
+    assert res.current_points == 33
+    assert res.max_points == 60
+    assert res.available_points == 9000
+
+    args = build_edge_launch_args(bypass_proxy=True)
+    assert "--disable-background-timer-throttling" in args
+    assert "--disable-backgrounding-occluded-windows" in args
+    assert "--disable-features=CalculateNativeWinOcclusion" in args
+    assert "--no-proxy-server" in args
+
+
+def test_scheduler_random_window_and_catchup(tmp_path: Path) -> None:
+    for _ in range(30):
+        t = pick_random_time_in_window("09:00", "11:30")
+        assert time_in_window(t, "09:00", "11:30")
+
+    store = StateStore(tmp_path / "sched.db")
+    cfg = AppConfig(
+        schedule_enabled=True,
+        schedule_window_start="09:00",
+        schedule_window_end="11:30",
+        schedule_catchup_enabled=True,
+        schedule_catchup_delay_min=3,
+    )
+    triggered: list[bool] = []
+    texts: list[str] = []
+    sched = DailyScheduler(
+        get_config=lambda: cfg,
+        state_store=store,
+        is_busy=lambda: False,
+        trigger_run=lambda: triggered.append(True),
+        on_schedule_update=lambda s: texts.append(s),
+        logger=logging.getLogger("test_sched"),
+    )
+
+    # Late boot at 14:00 schedules catchup at 14:03
+    t_boot = datetime(2026, 12, 9, 14, 0, 0)
+    assert sched.check_once(now=t_boot) is False
+    assert any("自动补跑" in x for x in texts)
+
+    # At 14:04 catchup triggers once
+    assert sched.check_once(now=datetime(2026, 12, 9, 14, 4, 0)) is True
+    assert len(triggered) == 1
+    # Calling again does not double-trigger
+    assert sched.check_once(now=datetime(2026, 12, 9, 14, 5, 0)) is False
+
+
+def test_orchestrator_adaptive_cooldown_and_completion(tmp_path: Path, monkeypatch) -> None:
+    from src.orchestrator import RewardsOrchestrator
+    from src.pc_search import PcPointsProgress
+    import src.orchestrator as orch_mod
+
+    store = StateStore(tmp_path / "orch.db")
+    tok = TokenStore(tmp_path / "tok.bin")
+    cfg = AppConfig(
+        enable_pc_search=True,
+        enable_daily_set=False,
+        enable_mobile_checkin=False,
+        enable_mobile_read=False,
+        pc_target_points_override=6,
+        cooldown_mode="adaptive",
+        cooldown_min_minutes=5,
+        cooldown_max_minutes=8,
+        stagnant_threshold=2,
+        search_delay_min_sec=1,
+        search_delay_max_sec=1,
+    )
+
+    # Sequence of API point reads: initial=0, search1=0 (stagnant 1), search2=0 (stagnant 2 -> cooldown!), search3=3, search4=6
+    points_seq = iter([0, 0, 0, 3, 6])
+    searches_done: list[str] = []
+
+    class FakeBrowser:
+        def __init__(self, *_a, **_kw) -> None:
+            pass
+
+        def start(self):
+            return None
+
+        def ensure_bing_logged_in(self) -> None:
+            return None
+
+        def fetch_pc_points_progress(self) -> PcPointsProgress:
+            pts = next(points_seq, 6)
+            return PcPointsProgress(current_points=pts, max_points=60, verified_from_api=True)
+
+        def perform_human_search(self, query: str, **_kw) -> None:
+            searches_done.append(query)
+
+        def close(self) -> None:
+            return None
+
+    class FakeQueryProvider:
+        def __init__(self, *_a, **_kw) -> None:
+            self.n = 0
+
+        def refresh_hot_queries(self, force: bool = False):
+            return []
+
+        def next_query(self, _custom=()):
+            self.n += 1
+            return f"自然测试词{self.n}"
+
+    monkeypatch.setattr(orch_mod, "EdgeBrowserSession", FakeBrowser)
+    monkeypatch.setattr(orch_mod, "QueryProvider", FakeQueryProvider)
+
+    cooldown_sleeps: list[float] = []
+    snaps = []
+    notifies = []
+
+    orch = RewardsOrchestrator(
+        get_config=lambda: cfg,
+        state_store=store,
+        token_store=tok,
+        logger=logging.getLogger("test_orch"),
+        on_snapshot=lambda s: snaps.append(s.status),
+        on_notify=lambda t, m: notifies.append((t, m)),
+    )
+
+    def fake_sleep(seconds: float, status=None, detail_prefix="", show_cooldown_timer=False):
+        if status == "COOLDOWN":
+            cooldown_sleeps.append(seconds)
+
+    monkeypatch.setattr(orch, "_interruptible_sleep", fake_sleep)
+
+    orch._run_safe()
+
+    # Exactly 1 adaptive cooldown triggered between 5 and 8 minutes (300..480s)
+    assert len(cooldown_sleeps) == 1
+    assert 300 <= cooldown_sleeps[0] <= 480
+    assert len(searches_done) == 4
+    daily = store.get_daily_state()
+    assert daily.completed is True
+    assert daily.pc_points == 6
+    assert "COMPLETED" in snaps
+    assert any("完成" in t for t, _ in notifies)
+
+
+def test_orchestrator_mobile_checkin_and_reads(tmp_path: Path, monkeypatch) -> None:
+    from src.mobile_rewards import MobileProgress
+    from src.orchestrator import RewardsOrchestrator
+    import src.orchestrator as orch_mod
+
+    store = StateStore(tmp_path / "mobile_orch.db")
+    tok = TokenStore(tmp_path / "tok.bin")
+    cfg = AppConfig(
+        enable_pc_search=False,
+        enable_daily_set=False,
+        enable_mobile_checkin=True,
+        enable_mobile_read=True,
+        mobile_read_target_count=3,
+        read_delay_min_sec=1,
+        read_delay_max_sec=1,
+    )
+
+    state_holder = {"checkin": False, "read_pts": 0, "reads": 0}
+
+    class FakeMobileClient:
+        def __init__(self, *_a, **_kw) -> None:
+            pass
+
+        def has_token(self) -> bool:
+            return True
+
+        def get_progress(self) -> MobileProgress:
+            return MobileProgress(
+                balance=5000,
+                country="CN",
+                checkin_done=state_holder["checkin"],
+                checkin_streak=2,
+                read_points=state_holder["read_pts"],
+                read_max_points=9,
+                read_points_per_article=3,
+                read_offer_id="ENUS_readarticle3_30points",
+            )
+
+        def perform_daily_checkin(self, country: str = "CN"):
+            state_holder["checkin"] = True
+            return True, 10
+
+        def perform_single_read(self, offer_id: str = "", country: str = "CN"):
+            state_holder["reads"] += 1
+            state_holder["read_pts"] += 3
+            return True, 3
+
+    monkeypatch.setattr(orch_mod, "MobileRewardsClient", FakeMobileClient)
+
+    orch = RewardsOrchestrator(
+        get_config=lambda: cfg,
+        state_store=store,
+        token_store=tok,
+        logger=logging.getLogger("test_mobile_orch"),
+        on_snapshot=lambda _s: None,
+        on_notify=lambda _t, _m: None,
+    )
+    monkeypatch.setattr(orch, "_interruptible_sleep", lambda *_a, **_kw: None)
+
+    orch._run_safe()
+
+    assert state_holder["checkin"] is True
+    assert state_holder["reads"] == 3
+    daily = store.get_daily_state()
+    assert daily.completed is True
+    assert daily.mobile_checkin_done is True
+    assert daily.mobile_read_count == 3
+    assert daily.mobile_read_points == 9
+
+
+def test_native_tray_icon_and_profile_cache_pruning(tmp_path: Path) -> None:
+    from src.pc_search import prune_edge_profile_cache
+    from src.win_tray import build_tray_icon_dib, create_native_hicon
+
+    dib = build_tray_icon_dib(32)
+    assert len(dib) == 40 + (32 * 32 * 4) + (32 * 4)
+    hicon = create_native_hicon()
+    assert hicon
+
+    # Verify cache pruning deletes Cache/BrowserMetrics while keeping Network/Cookies intact
+    prof = tmp_path / "edge_profile"
+    (prof / "BrowserMetrics").mkdir(parents=True)
+    (prof / "BrowserMetrics" / "metrics.pma").write_bytes(b"x" * 2048)
+    (prof / "Default" / "Cache").mkdir(parents=True)
+    (prof / "Default" / "Cache" / "data_0").write_bytes(b"y" * 4096)
+    (prof / "Default" / "Network").mkdir(parents=True)
+    cookies_file = prof / "Default" / "Network" / "Cookies"
+    cookies_file.write_bytes(b"cookie-data")
+
+    freed = prune_edge_profile_cache(prof)
+    assert freed >= 6144
+    assert not (prof / "BrowserMetrics").exists()
+    assert not (prof / "Default" / "Cache").exists()
+    assert cookies_file.is_file()
+    assert cookies_file.read_bytes() == b"cookie-data"
+
+
+def test_config_time_normalization_and_captcha_false_positive_guard() -> None:
+    from src.exceptions import HumanVerificationRequiredError
+    from src.pc_search import EdgeBrowserSession
+
+    cfg = AppConfig(schedule_window_start="9:5", schedule_window_end="invalid")
+    cfg.validate()
+    assert cfg.schedule_window_start == "09:05"
+    assert cfg.schedule_window_end == "11:30"
+
+    sess = EdgeBrowserSession(cfg, logging.getLogger("test_guard"))
+
+    class FakePageNormalSerp:
+        def get_url(self) -> str:
+            return "https://cn.bing.com/search?q=cloudflare+turnstile+captcha"
+
+        def evaluate(self, _expr: str, **_kw):
+            return {
+                "hasNormalBing": True,
+                "hasCaptchaWidget": False,
+                "title": "cloudflare turnstile captcha - 搜索",
+                "text": "cloudflare turnstile captcha 人机验证技术介绍",
+            }
+
+    # Normal SERP mentioning 'captcha' / '人机验证' must NOT false-trigger pause
+    sess.check_page_health(FakePageNormalSerp())  # type: ignore[arg-type]
+
+    class FakePageRealInterstitial:
+        def get_url(self) -> str:
+            return "https://cn.bing.com/challenge"
+
+        def evaluate(self, _expr: str, **_kw):
+            return {
+                "hasNormalBing": False,
+                "hasCaptchaWidget": False,
+                "title": "Verify you are human",
+                "text": "Please verify you are human to continue",
+            }
+
+    import pytest
+
+    with pytest.raises(HumanVerificationRequiredError):
+        sess.check_page_health(FakePageRealInterstitial())  # type: ignore[arg-type]
+
+
+def test_log_center_helpers_and_daily_history(tmp_path: Path) -> None:
+    from src.logging_setup import export_log_lines, list_log_files, read_and_filter_log
+
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    main_log = log_dir / "bing_rewards.log"
+    backup_log = log_dir / "bing_rewards.log.1"
+    backup_log.write_text("2026-12-08 10:00:00 [INFO] 旧日志记录\n", encoding="utf-8")
+    main_log.write_text(
+        "\n".join(
+            [
+                "2026-12-09 09:00:01 [INFO] 执行 PC 搜索 #1：苏州园林",
+                "2026-12-09 09:05:00 [WARNING] 连续 2 次未加分，进入冷却",
+                "2026-12-09 09:10:00 [ERROR] 网络连接超时",
+                "Traceback (most recent call last):",
+                "  File 'test.py', line 1, in <module>",
+                "TimeoutError: timed out",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    files = list_log_files(log_dir)
+    assert [p.name for p in files] == ["bing_rewards.log", "bing_rewards.log.1"]
+
+    all_lines = read_and_filter_log(main_log, level="ALL")
+    assert len(all_lines) == 6
+
+    err_lines = read_and_filter_log(main_log, level="ERROR")
+    assert len(err_lines) == 4
+    assert all(lv == "ERROR" for lv, _ in err_lines)
+    assert any("TimeoutError" in ln for _, ln in err_lines)
+
+    kw_lines = read_and_filter_log(main_log, level="ALL", keyword="苏州")
+    assert len(kw_lines) == 1 and "苏州园林" in kw_lines[0][1]
+
+    exported = tmp_path / "out.log"
+    export_log_lines(err_lines, exported)
+    assert "TimeoutError" in exported.read_text(encoding="utf-8")
+
+    st = StateStore(tmp_path / "hist.db")
+    d1 = st.get_daily_state("2026-12-08")
+    d1.completed = True
+    d1.pc_points = 60
+    st.save_daily_state(d1)
+    d2 = st.get_daily_state("2026-12-09")
+    d2.pc_points = 30
+    st.save_daily_state(d2)
+    rows = st.list_daily_states(limit=30)
+    assert [r.day for r in rows] == ["2026-12-09", "2026-12-08"]
+    assert rows[1].completed is True
+
+
+def test_bing_search_url_guard_and_zero_point_checkin_verification(tmp_path: Path, monkeypatch) -> None:
+    from src.mobile_rewards import MobileProgress
+    from src.orchestrator import RewardsOrchestrator
+    from src.pc_search import is_bing_search_url
+    import src.orchestrator as orch_mod
+
+    # Ensure rewards.bing.com and panelflyout are NOT treated as valid Bing search pages
+    assert is_bing_search_url("https://cn.bing.com/") is True
+    assert is_bing_search_url("https://cn.bing.com/search?q=test") is True
+    assert is_bing_search_url("https://www.bing.com/search?q=test") is True
+    assert is_bing_search_url("https://rewards.bing.com/") is False
+    assert is_bing_search_url("https://rewards.bing.com/about") is False
+    assert is_bing_search_url("https://cn.bing.com/rewards/panelflyout?channel=bingflyout") is False
+    assert is_bing_search_url("about:blank") is False
+
+    # Ensure HTTP 200 + 0 points with server checkin_done=False does NOT falsely mark check-in done
+    store = StateStore(tmp_path / "zero_ci.db")
+    tok = TokenStore(tmp_path / "tok.bin")
+    cfg = AppConfig(
+        enable_pc_search=False,
+        enable_daily_set=False,
+        enable_mobile_checkin=True,
+        enable_mobile_read=False,
+    )
+
+    class FakeZeroCheckinClient:
+        def __init__(self, *_a, **_kw) -> None:
+            pass
+
+        def has_token(self) -> bool:
+            return True
+
+        def get_progress(self) -> MobileProgress:
+            return MobileProgress(balance=1000, country="CN", checkin_done=False)
+
+        def perform_daily_checkin(self, country: str = "CN"):
+            return True, 0
+
+    monkeypatch.setattr(orch_mod, "MobileRewardsClient", FakeZeroCheckinClient)
+    orch = RewardsOrchestrator(
+        get_config=lambda: cfg,
+        state_store=store,
+        token_store=tok,
+        logger=logging.getLogger("test_zero_ci"),
+        on_snapshot=lambda _s: None,
+        on_notify=lambda _t, _m: None,
+    )
+    monkeypatch.setattr(orch, "_interruptible_sleep", lambda *_a, **_kw: None)
+    orch._run_safe()
+
+    daily = store.get_daily_state()
+    assert daily.mobile_checkin_done is False
+    assert daily.completed is False
+
+
+def test_cdp_enter_key_sends_keydown_with_cr() -> None:
+    from src.cdp_client import CDPPageClient
+
+    sent: list[tuple[str, dict]] = []
+
+    class DummyPage(CDPPageClient):
+        def __init__(self) -> None:
+            self._closed = False
+
+        def send(self, method: str, params=None, timeout: float = 20.0):
+            sent.append((method, dict(params or {})))
+            return {}
+
+    p = DummyPage()
+    p.press_key("Enter", "Enter", 13)
+    assert len(sent) == 2
+    assert sent[0][1]["type"] == "keyDown"
+    assert sent[0][1]["text"] == "\r"
+    assert sent[0][1]["unmodifiedText"] == "\r"
+    assert sent[1][1]["type"] == "keyUp"
+
+    sent.clear()
+    p.press_key("Backspace", "Backspace", 8)
+    assert sent[0][1]["type"] == "rawKeyDown"
+    assert "text" not in sent[0][1]
+
+
+def test_more_activities_parsing_and_state_persistence(tmp_path: Path) -> None:
+    sample = {
+        "response": {
+            "balance": 2000,
+            "country": "cn",
+            "promotions": [
+                {
+                    "name": "Gamification_DailySet_ZHCN_20261210_Child1",
+                    "attributes": {
+                        "daily_set_date": "12/10/2026",
+                        "offerid": "Gamification_DailySet_ZHCN_20261210_Child1",
+                        "title": "即将举行的体育赛事",
+                        "type": "urlreward",
+                        "progress": "10",
+                        "max": "10",
+                        "complete": "True",
+                        "destination": "https://www.bing.com/search?q=sports",
+                    },
+                },
+                {
+                    "name": "ZHstar_Rewards_DailyGlobalOffer_Evergreen_Thursday",
+                    "attributes": {
+                        "offerid": "ZHstar_Rewards_DailyGlobalOffer_Evergreen_Thursday",
+                        "title": "周中拼图",
+                        "type": "urlreward",
+                        "progress": "0",
+                        "max": "5",
+                        "complete": "False",
+                        "destination": "https://www.bing.com/spotlight/imagepuzzle?form=ML2BF0",
+                    },
+                },
+                {
+                    "name": "ZHstar_Rewards_DailyGlobalOffer_Evergreen_Tuesday",
+                    "attributes": {
+                        "offerid": "ZHstar_Rewards_DailyGlobalOffer_Evergreen_Tuesday",
+                        "title": "你是否知道答案？",
+                        "type": "urlreward",
+                        "progress": "5",
+                        "max": "5",
+                        "complete": "True",
+                        "destination": "https://www.bing.com/search?q=Bing%20Homepage%20quiz",
+                    },
+                },
+                # Should be ignored: hidden / 0-point / referral / store
+                {
+                    "name": "Hidden_Url_Offer",
+                    "attributes": {
+                        "offerid": "Hidden_Url_Offer",
+                        "type": "urlreward",
+                        "hidden": "True",
+                        "max": "5",
+                        "destination": "https://www.bing.com/",
+                    },
+                },
+                {
+                    "name": "Refer_Promo",
+                    "attributes": {
+                        "offerid": "Refer_Promo",
+                        "type": "urlreward",
+                        "max": "100",
+                        "destination": "https://rewards.bing.com/referandearn",
+                    },
+                },
+                {
+                    "name": "Zero_Point_Ad",
+                    "attributes": {
+                        "offerid": "Zero_Point_Ad",
+                        "type": "urlreward",
+                        "max": "0",
+                        "destination": "https://www.bing.com/search?q=epl",
+                    },
+                },
+            ],
+        }
+    }
+
+    prog = parse_dapi_me_progress(sample, today_yyyymmdd="20261210")
+    assert prog.daily_set_total_count == 1
+    assert prog.more_activities_total_count == 2
+    assert prog.more_activities_done_count == 1
+    assert prog.more_activities_points == 5
+    assert prog.more_activities_max_points == 10
+    assert [c.title for c in prog.more_activity_cards] == ["周中拼图", "你是否知道答案？"]
+
+    # Verify StateStore persists more_act_* cleanly
+    st = StateStore(tmp_path / "more.db")
+    d = st.get_daily_state("2026-12-10")
+    d.more_act_done = 2
+    d.more_act_total = 3
+    d.more_act_points = 10
+    d.more_act_max_points = 15
+    st.save_daily_state(d)
+    loaded = st.get_daily_state("2026-12-10")
+    assert (loaded.more_act_done, loaded.more_act_total, loaded.more_act_points, loaded.more_act_max_points) == (
+        2,
+        3,
+        10,
+        15,
+    )
+
+

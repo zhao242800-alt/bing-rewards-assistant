@@ -1,0 +1,1088 @@
+"""Zero-dependency native CDP + local Microsoft Edge automation for CN Bing PC search & Daily Set."""
+
+from __future__ import annotations
+
+import ctypes
+import ctypes.wintypes as wintypes
+import json
+import logging
+import os
+import random
+import re
+import shutil
+import socket
+import subprocess
+import time
+import urllib.parse
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable
+
+from .cdp_client import CDPError, CDPPageClient
+from .config import AppConfig
+from .exceptions import (
+    HumanVerificationRequiredError,
+    LoginRequiredError,
+    TaskCancelledError,
+)
+from .http_client import http_request
+from .mobile_rewards import (
+    DailySetCard,
+    build_mobile_oauth_authorize_url,
+    extract_oauth_code_from_url,
+)
+from .paths import EDGE_PROFILE_DIR, ensure_directories
+
+BING_CN_URL = "https://cn.bing.com/"
+REWARDS_USERINFO_URL = "https://rewards.bing.com/api/getuserinfo?type=1"
+REWARDS_DASHBOARD_URL = "https://rewards.bing.com/"
+REWARDS_FLYOUT_URL = "https://cn.bing.com/rewards/panelflyout?channel=bingflyout&partnerId=BingRewards"
+
+
+def is_bing_search_url(url: str) -> bool:
+    """Return True only for cn.bing.com / www.bing.com homepage or /search pages (excludes rewards/panelflyout)."""
+    if not url:
+        return False
+    parsed = urllib.parse.urlparse(url.lower())
+    if parsed.netloc not in ("cn.bing.com", "www.bing.com", "bing.com"):
+        return False
+    path = parsed.path or "/"
+    return path in ("", "/") or path.startswith("/search")
+
+_LOGIN_HOST_PATTERNS = (
+    "login.live.com",
+    "login.microsoftonline.com",
+    "account.live.com",
+)
+_ACCOUNT_BANNER_KEYWORDS = (
+    "unusual search activity",
+    "account has been suspended",
+    "异常搜索活动",
+    "账号已被暂停",
+    "帐户已被暂停",
+)
+_INTERSTITIAL_CHALLENGE_KEYWORDS = (
+    "verify you are human",
+    "人机验证",
+    "请完成安全验证",
+    "验证您是真人",
+    "captcha",
+    "hcaptcha",
+    "turnstile",
+)
+
+# Disposable Edge cache & telemetry paths safe to remove on close (preserves Cookies & login!)
+_DISPOSABLE_PROFILE_PATHS = (
+    "BrowserMetrics",
+    "BrowserMetrics-spare.pma",
+    "GPUPersistentCache",
+    "ShaderCache",
+    "GrShaderCache",
+    "GraphiteDawnCache",
+    "Crashpad",
+    "Default/Cache",
+    "Default/Code Cache",
+    "Default/GPUCache",
+    "Default/DawnWebGPUCache",
+    "Default/DawnGraphiteCache",
+    "Default/Service Worker/CacheStorage",
+)
+
+
+@dataclass
+class PcPointsProgress:
+    """Real-time PC search progress from Microsoft Rewards dashboard API."""
+
+    current_points: int = 0
+    max_points: int = 60
+    available_points: int = 0
+    verified_from_api: bool = False
+
+
+def parse_pc_points_from_userinfo(data: dict[str, Any], fallback_max: int = 60) -> PcPointsProgress:
+    """Parse PC search progress from /api/getuserinfo or dashboard JSON."""
+    dashboard = data.get("dashboard", data) if isinstance(data, dict) else {}
+    user_status = dashboard.get("userStatus", {}) if isinstance(dashboard, dict) else {}
+    counters = user_status.get("counters", {}) if isinstance(user_status, dict) else {}
+    if not counters and isinstance(dashboard, dict):
+        counters = dashboard.get("userCounters", {}) or {}
+
+    available = int(user_status.get("availablePoints", 0) or 0)
+    pc_items = counters.get("pcSearch", []) if isinstance(counters, dict) else []
+
+    total_current = 0
+    total_max = 0
+    if isinstance(pc_items, list):
+        for item in pc_items:
+            if not isinstance(item, dict):
+                continue
+            total_current += int(item.get("pointProgress", 0) or 0)
+            total_max += int(item.get("pointMax", 0) or 0)
+
+    if total_max <= 0:
+        total_max = fallback_max
+
+    return PcPointsProgress(
+        current_points=total_current,
+        max_points=total_max,
+        available_points=available,
+        verified_from_api=bool(pc_items),
+    )
+
+
+def _get_work_area() -> tuple[int, int, int, int]:
+    """Return Windows desktop work area (left, top, right, bottom) excluding taskbar."""
+    if os.name == "nt":
+        rect = wintypes.RECT()
+        if ctypes.windll.user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0):
+            return int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)
+    return 0, 0, 1280, 720
+
+
+def build_edge_launch_args(
+    bypass_proxy: bool = True,
+    window_mode: str = "minimized",
+) -> list[str]:
+    """Build Chromium/Edge flags for lock-screen stability, low disk cache, and non-intrusive window."""
+    if window_mode == "small_corner":
+        w, h = 480, 360
+        _l, _t, right, bottom = _get_work_area()
+        pos_x = max(0, right - w - 16)
+        pos_y = max(0, bottom - h - 16)
+        size_args = [f"--window-size={w},{h}", f"--window-position={pos_x},{pos_y}"]
+    else:
+        size_args = ["--window-size=1280,820"]
+
+    args = [
+        # Prevent Chromium from freezing/throttling tabs when minimized or locked (Win+L)
+        "--disable-background-timer-throttling",
+        "--disable-backgrounding-occluded-windows",
+        "--disable-renderer-backgrounding",
+        "--disable-features=CalculateNativeWinOcclusion",
+        # Keep dedicated profile compact (~3-5 MB)
+        "--disk-cache-size=1048576",
+        "--media-cache-size=1048576",
+        "--disable-metrics",
+        "--disable-metrics-reporting",
+        "--no-first-run",
+        "--no-default-browser-check",
+        *size_args,
+        "--lang=zh-CN",
+    ]
+    if bypass_proxy:
+        args.append("--no-proxy-server")
+    return args
+
+
+def prune_edge_profile_cache(profile_dir: Path) -> int:
+    """Remove disposable Edge HTTP/GPU/metrics caches while preserving Cookies and login data."""
+    if not profile_dir.is_dir():
+        return 0
+    removed_bytes = 0
+    for rel in _DISPOSABLE_PROFILE_PATHS:
+        target = profile_dir / rel
+        if not target.exists():
+            continue
+        try:
+            if target.is_file():
+                removed_bytes += target.stat().st_size
+                target.unlink(missing_ok=True)
+            elif target.is_dir():
+                for f in target.rglob("*"):
+                    if f.is_file():
+                        try:
+                            removed_bytes += f.stat().st_size
+                        except OSError:
+                            pass
+                shutil.rmtree(target, ignore_errors=True)
+        except OSError:
+            continue
+    return removed_bytes
+
+
+def _find_free_local_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+class EdgeBrowserSession:
+    """Manages a visible, persistent local Edge browser via native CDP (zero external deps)."""
+
+    def __init__(
+        self,
+        config: AppConfig,
+        logger: logging.Logger,
+        profile_dir: Path = EDGE_PROFILE_DIR,
+    ) -> None:
+        self.config = config
+        self.logger = logger
+        self.profile_dir = profile_dir
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._debug_port: int = 0
+        self._page: CDPPageClient | None = None
+
+    def _cdp_http_url(self, path: str) -> str:
+        return f"http://127.0.0.1:{self._debug_port}{path}"
+
+    def _list_page_targets(self) -> list[dict[str, Any]]:
+        if not self._debug_port:
+            return []
+        try:
+            resp = http_request("GET", self._cdp_http_url("/json/list"), timeout=3.0, bypass_proxy=True)
+            if resp.status_code != 200:
+                return []
+            items = resp.json()
+            if not isinstance(items, list):
+                return []
+            return [t for t in items if isinstance(t, dict) and t.get("type") == "page"]
+        except Exception:
+            return []
+
+    def _open_new_tab(self, url: str = "about:blank") -> CDPPageClient:
+        encoded = urllib.parse.quote(url, safe=":/?&=%+#-_.~")
+        # Edge/Chromium >= 111 accepts PUT /json/new?url
+        resp = http_request("PUT", self._cdp_http_url(f"/json/new?{encoded}"), timeout=8.0, bypass_proxy=True)
+        if resp.status_code != 200:
+            resp = http_request("GET", self._cdp_http_url(f"/json/new?{encoded}"), timeout=8.0, bypass_proxy=True)
+        if resp.status_code != 200:
+            raise CDPError(f"无法新建 Edge 标签页 (HTTP {resp.status_code})")
+        info = resp.json()
+        ws_url = str(info.get("webSocketDebuggerUrl", ""))
+        target_id = str(info.get("id", ""))
+        if not ws_url:
+            raise CDPError("新建标签页未返回 webSocketDebuggerUrl")
+        tab = CDPPageClient(ws_url, target_id=target_id)
+        tab.enable_domains()
+        return tab
+
+    def _close_tab(self, tab: CDPPageClient) -> None:
+        tid = tab.target_id
+        tab.close()
+        if tid and self._debug_port:
+            try:
+                http_request("GET", self._cdp_http_url(f"/json/close/{tid}"), timeout=3.0, bypass_proxy=True)
+            except Exception:
+                pass
+
+    def is_page_open(self) -> bool:
+        """Return True while the Edge process and at least one page target remain open."""
+        if self._proc is None or self._proc.poll() is not None:
+            return False
+        return bool(self._list_page_targets())
+
+    def start(self, force_visible: bool = False) -> CDPPageClient:
+        """Launch local Microsoft Edge with dedicated profile and attach CDP."""
+        ensure_directories()
+        if self._page is not None and not self._page.is_closed and self.is_page_open():
+            if force_visible:
+                self.restore_window()
+            return self._page
+
+        edge_path = self.config.resolved_edge_path()
+        if not edge_path:
+            raise RuntimeError("未检测到本地 Microsoft Edge，请在配置页手动指定 msedge.exe 路径。")
+
+        mode = "normal" if force_visible else self.config.edge_window_mode
+        self._debug_port = _find_free_local_port()
+        cmd = [
+            edge_path,
+            f"--remote-debugging-port={self._debug_port}",
+            f"--user-data-dir={self.profile_dir}",
+            *build_edge_launch_args(bypass_proxy=self.config.bypass_proxy, window_mode=mode),
+            "about:blank",
+        ]
+        self.logger.info(
+            "启动独立 Edge 窗口 (原生CDP 端口=%d, 模式=%s, 直连=%s): %s",
+            self._debug_port,
+            mode,
+            self.config.bypass_proxy,
+            edge_path,
+        )
+
+        startupinfo = None
+        if os.name == "nt":
+            startupinfo = subprocess.STARTUPINFO()
+            if mode == "minimized":
+                # SW_SHOWMINNOACTIVE (7): start minimized without stealing focus
+                startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+                startupinfo.wShowWindow = 7
+            elif mode == "small_corner":
+                # SW_SHOWNOACTIVATE (4): show small corner window without stealing focus
+                startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+                startupinfo.wShowWindow = 4
+
+        self._proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            startupinfo=startupinfo,
+        )
+
+        # Wait for Edge CDP endpoint to become ready
+        deadline = time.monotonic() + 20.0
+        target: dict[str, Any] | None = None
+        while time.monotonic() < deadline:
+            if self._proc.poll() is not None:
+                raise RuntimeError(
+                    "专属 Edge 进程启动后立即退出（可能同一专属 Profile 已被另一个窗口占用）。"
+                )
+            pages = self._list_page_targets()
+            if pages:
+                target = pages[0]
+                break
+            time.sleep(0.25)
+
+        if not target or not target.get("webSocketDebuggerUrl"):
+            self.close()
+            raise RuntimeError("连接专属 Edge CDP 调试端口超时。")
+
+        self._page = CDPPageClient(
+            ws_url=str(target["webSocketDebuggerUrl"]),
+            target_id=str(target.get("id", "")),
+        )
+        self._page.enable_domains()
+        self.apply_window_mode(mode)
+        return self._page
+
+    def apply_window_mode(self, mode: str) -> None:
+        """Apply minimized / small_corner / normal window bounds via CDP Browser domain."""
+        if self._page is None or self._page.is_closed:
+            return
+        try:
+            win_info = self._page.send(
+                "Browser.getWindowForTarget",
+                {"targetId": self._page.target_id},
+                timeout=5.0,
+            )
+            win_id = win_info.get("windowId")
+            if win_id is None:
+                return
+            if mode == "minimized":
+                self._page.send(
+                    "Browser.setWindowBounds",
+                    {"windowId": win_id, "bounds": {"windowState": "minimized"}},
+                    timeout=5.0,
+                )
+            elif mode == "small_corner":
+                w, h = 480, 360
+                _l, _t, right, bottom = _get_work_area()
+                self._page.send(
+                    "Browser.setWindowBounds",
+                    {
+                        "windowId": win_id,
+                        "bounds": {
+                            "windowState": "normal",
+                            "left": max(0, right - w - 16),
+                            "top": max(0, bottom - h - 16),
+                            "width": w,
+                            "height": h,
+                        },
+                    },
+                    timeout=5.0,
+                )
+            elif mode == "normal":
+                self._page.send(
+                    "Browser.setWindowBounds",
+                    {
+                        "windowId": win_id,
+                        "bounds": {"windowState": "normal", "width": 1280, "height": 820},
+                    },
+                    timeout=5.0,
+                )
+        except Exception as exc:
+            self.logger.debug("设置 Edge 窗口模式 (%s) 忽略非致命异常: %s", mode, exc)
+
+    def restore_window(self) -> None:
+        """Restore Edge to a normal visible window when user manual intervention is needed."""
+        self.apply_window_mode("normal")
+
+    @property
+    def page(self) -> CDPPageClient:
+        if self._page is None or self._page.is_closed:
+            return self.start()
+        return self._page
+
+    def close(self) -> None:
+        """Close Edge cleanly and prune disposable caches (keeping login cookies intact)."""
+        if self._page is not None:
+            try:
+                self._page.send("Browser.close", timeout=3.0)
+            except Exception:
+                pass
+            try:
+                self._page.close()
+            except Exception:
+                pass
+            self._page = None
+
+        if self._proc is not None:
+            try:
+                self._proc.wait(timeout=4.0)
+            except subprocess.TimeoutExpired:
+                try:
+                    self._proc.terminate()
+                    self._proc.wait(timeout=3.0)
+                except Exception:
+                    try:
+                        self._proc.kill()
+                    except Exception:
+                        pass
+            self._proc = None
+
+        self._debug_port = 0
+        # Give OS a brief moment to release file handles, then prune pure cache/metrics folders
+        time.sleep(0.3)
+        freed = prune_edge_profile_cache(self.profile_dir)
+        if freed > 1024 * 1024:
+            self.logger.info("已自动清理专属 Edge 临时缓存 %.1f MB（登录态已保留）。", freed / (1024 * 1024))
+
+    def _sleep_checked(self, seconds: float, check_cancel: Callable[[], None] | None) -> None:
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            if check_cancel:
+                check_cancel()
+            time.sleep(min(0.25, max(0.05, end - time.monotonic())))
+
+    def check_page_health(self, page: CDPPageClient) -> None:
+        """Detect login redirects, account warning banners, or genuine CAPTCHA interstitials."""
+        url_lower = page.get_url().lower()
+        for host in _LOGIN_HOST_PATTERNS:
+            if host in url_lower:
+                raise LoginRequiredError()
+
+        try:
+            health = page.evaluate(
+                """
+                (() => {
+                    const hasNormalBing = Boolean(
+                        document.querySelector('#b_results') || document.querySelector('#sb_form_q')
+                    );
+                    const hasCaptchaWidget = Boolean(
+                        document.querySelector('#b_captcha, iframe[src*="captcha"], iframe[src*="turnstile"], iframe[src*="hcaptcha"]')
+                    );
+                    const title = (document.title || '').toLowerCase();
+                    const text = ((document.body && document.body.innerText) || '').slice(0, 2000).toLowerCase();
+                    return { hasNormalBing, hasCaptchaWidget, title, text };
+                })()
+                """,
+                timeout=5.0,
+            )
+        except Exception:
+            health = None
+
+        if not isinstance(health, dict):
+            return
+
+        if health.get("hasCaptchaWidget"):
+            raise HumanVerificationRequiredError(
+                "检测到页面嵌入人机验证组件，请在 Edge 窗口中手动处理后点击继续。"
+            )
+
+        combined = f"{health.get('title', '')}\n{health.get('text', '')}"
+        for kw in _ACCOUNT_BANNER_KEYWORDS:
+            if kw in combined:
+                raise HumanVerificationRequiredError(
+                    f"检测到微软账号/搜索限制提示（关键词: {kw}），已暂停保护账号，请在 Edge 中查看。"
+                )
+
+        # Only inspect generic CAPTCHA keywords when Bing did NOT render normal search UI
+        # (prevents false positives when searching tech news mentioning 'captcha' or '人机验证')
+        if not health.get("hasNormalBing"):
+            for kw in _INTERSTITIAL_CHALLENGE_KEYWORDS:
+                if kw in combined:
+                    raise HumanVerificationRequiredError(
+                        f"页面出现安全/人机验证提示（关键词: {kw}），请在 Edge 窗口中手动处理后点击继续。"
+                    )
+
+    def read_serp_balance(self) -> int | None:
+        """Read live Rewards total points balance directly from cn.bing.com DOM (zero extra requests)."""
+        if self._page is None or self._page.is_closed:
+            return None
+        try:
+            raw = str(
+                self._page.evaluate(
+                    """
+                    (() => {
+                        for (const sel of ['.points-container', '#id_rc', '[aria-label*="Rewards"]']) {
+                            const el = document.querySelector(sel);
+                            if (el) {
+                                const txt = (el.innerText || el.textContent || '').replace(/[,\\s]/g, '');
+                                if (/^\\d{1,9}$/.test(txt)) return txt;
+                            }
+                        }
+                        return '';
+                    })()
+                    """,
+                    timeout=3.0,
+                )
+                or ""
+            )
+            if raw.isdigit():
+                return int(raw)
+        except Exception:
+            pass
+        return None
+
+    def ensure_bing_logged_in(self) -> None:
+        """Open cn.bing.com and verify Microsoft account login cookies/state."""
+        page = self.page
+        page.navigate(BING_CN_URL, wait_ready_timeout=25.0)
+        time.sleep(1.5)
+        self.check_page_health(page)
+
+        cookies = page.get_cookies(["https://cn.bing.com", "https://www.bing.com"])
+        has_u_cookie = any(c.get("name") == "_U" and c.get("value") for c in cookies)
+        if not has_u_cookie:
+            id_name = str(
+                page.evaluate(
+                    "(document.querySelector('#id_n') && document.querySelector('#id_n').innerText || '').trim()",
+                    timeout=4.0,
+                )
+                or ""
+            )
+            if not id_name:
+                raise LoginRequiredError(
+                    "检测到专属 Edge 中尚未登录微软账号。请在已打开的 Edge 窗口右上角登录必应后，点击“继续执行”。"
+                )
+
+    def fetch_pc_points_progress(self) -> PcPointsProgress:
+        """Fallback PC search progress reader via rewards.bing.com in Edge (used if OAuth not linked)."""
+        tab = self._open_new_tab(REWARDS_DASHBOARD_URL)
+        try:
+            tab.wait_dom_ready(timeout=25.0)
+            time.sleep(2.0)
+            self.check_page_health(tab)
+
+            # Fetch /api/getuserinfo from inside the authenticated page origin
+            js_fetch = """
+            (async () => {
+                try {
+                    const r = await fetch('/api/getuserinfo?type=1', {
+                        headers: {'X-Requested-With': 'XMLHttpRequest'},
+                        credentials: 'include'
+                    });
+                    if (!r.ok) return '';
+                    return await r.text();
+                } catch (e) { return ''; }
+            })()
+            """
+            raw = str(tab.evaluate(js_fetch, await_promise=True, timeout=15.0) or "")
+            if raw.lstrip().startswith("{"):
+                progress = parse_pc_points_from_userinfo(
+                    json.loads(raw), fallback_max=self.config.pc_fallback_max_points
+                )
+                if progress.verified_from_api:
+                    return progress
+
+            # Fallback: parse inline var dashboard = {...};
+            html = str(tab.evaluate("document.documentElement.outerHTML", timeout=10.0) or "")
+            match = re.search(r"var\s+dashboard\s*=\s*(\{.*?\});\s*\n", html, re.DOTALL)
+            if match:
+                return parse_pc_points_from_userinfo(
+                    {"dashboard": json.loads(match.group(1))},
+                    fallback_max=self.config.pc_fallback_max_points,
+                )
+        except (LoginRequiredError, HumanVerificationRequiredError):
+            raise
+        except Exception as exc:
+            self.logger.debug("浏览器回退读取 PC 积分失败: %s", exc)
+        finally:
+            self._close_tab(tab)
+
+        return PcPointsProgress(
+            current_points=0,
+            max_points=self.config.pc_fallback_max_points,
+            verified_from_api=False,
+        )
+
+    def perform_human_search(
+        self,
+        query: str,
+        click_result_probability: float = 0.35,
+        check_cancel: Callable[[], None] | None = None,
+    ) -> None:
+        """Execute one humanized PC search on cn.bing.com purely via CDP DOM/Input events."""
+        page = self.page
+        if check_cancel:
+            check_cancel()
+
+        if not is_bing_search_url(page.get_url()):
+            page.navigate(BING_CN_URL, wait_ready_timeout=25.0)
+            self._sleep_checked(random.uniform(1.0, 2.0), check_cancel)
+
+        self.check_page_health(page)
+
+        # Scroll back to top so #sb_form_q is always visible inside viewport (never y < 0!)
+        try:
+            page.evaluate("window.scrollTo({top: 0, behavior: 'instant'})", timeout=4.0)
+            self._sleep_checked(0.15, check_cancel)
+        except Exception:
+            pass
+
+        # Locate #sb_form_q bounding box; recover once via BING_CN_URL if missing
+        box = self._wait_for_element_center(page, "#sb_form_q", timeout=12.0, check_cancel=check_cancel)
+        if not box:
+            self.logger.info("当前页面未检测到搜索框，重新导航至必应首页...")
+            page.navigate(BING_CN_URL, wait_ready_timeout=25.0)
+            self._sleep_checked(random.uniform(1.5, 2.5), check_cancel)
+            self.check_page_health(page)
+            box = self._wait_for_element_center(page, "#sb_form_q", timeout=15.0, check_cancel=check_cancel)
+        if not box:
+            raise RuntimeError(f"未在必应页面找到搜索框 #sb_form_q (当前URL: {page.get_url()})")
+
+        page.mouse_click(box[0], box[1])
+        page.evaluate(
+            "(() => { const el = document.querySelector('#sb_form_q'); if (el) { el.focus(); el.select(); } })()",
+            timeout=5.0,
+        )
+        self._sleep_checked(random.uniform(0.15, 0.35), check_cancel)
+        page.press_key("Backspace", "Backspace", 8)
+        # Guarantee input is truly empty (CDP Ctrl+A can be ignored on some IME/dropdown states)
+        page.evaluate(
+            """
+            (() => {
+                const el = document.querySelector('#sb_form_q');
+                if (el && el.value) {
+                    el.value = '';
+                    el.dispatchEvent(new Event('input', {bubbles: true}));
+                }
+                if (el) el.focus();
+            })()
+            """,
+            timeout=4.0,
+        )
+        self._sleep_checked(random.uniform(0.15, 0.35), check_cancel)
+
+        # Simulate realistic Chinese Pinyin IME typing (1-2 chars per commit with natural pauses)
+        idx = 0
+        while idx < len(query):
+            if check_cancel:
+                check_cancel()
+            step = 2 if (idx + 1 < len(query) and random.random() < 0.45) else 1
+            chunk = query[idx : idx + step]
+            idx += step
+            page.insert_text(chunk)
+            self._sleep_checked(random.uniform(0.08, 0.24), check_cancel)
+            if random.random() < 0.15:
+                self._sleep_checked(random.uniform(0.18, 0.45), check_cancel)
+
+        self._sleep_checked(random.uniform(0.35, 0.85), check_cancel)
+        prev_url = page.get_url()
+        page.press_key("Enter", "Enter", 13)
+
+        # Wait until navigation actually leaves prev_url (avoids matching stale #b_results!)
+        navigated = self._wait_for_url_change(page, prev_url, timeout=6.0, check_cancel=check_cancel)
+        if not navigated:
+            # Fallback 1: click native Bing search submit button (#sb_form_go / label[for=sb_form_go])
+            self.logger.debug("回车提交未触发页面跳转，尝试点击必应搜索按钮提交...")
+            go_box = self._wait_for_element_center(
+                page, "#sb_form_go, label[for='sb_form_go'], #search_icon", timeout=2.0, check_cancel=check_cancel
+            )
+            if go_box:
+                page.mouse_click(go_box[0], go_box[1])
+                navigated = self._wait_for_url_change(page, prev_url, timeout=6.0, check_cancel=check_cancel)
+        if not navigated:
+            # Fallback 2: native HTMLFormElement.requestSubmit() on #sb_form
+            try:
+                page.evaluate(
+                    "(() => { const f = document.querySelector('#sb_form'); if (f) { f.requestSubmit ? f.requestSubmit() : f.submit(); } })()",
+                    timeout=4.0,
+                )
+            except Exception:
+                pass
+            navigated = self._wait_for_url_change(page, prev_url, timeout=6.0, check_cancel=check_cancel)
+        if not navigated:
+            raise RuntimeError(f"提交搜索后页面未发生跳转 (关键词: {query})")
+
+        page.wait_dom_ready(timeout=15.0)
+        self._wait_for_element_center(page, "#b_results", timeout=15.0, check_cancel=check_cancel)
+        self._sleep_checked(random.uniform(2.0, 4.0), check_cancel)
+        self.check_page_health(page)
+
+        # Smooth randomized scrolling with varying viewport mouse positions
+        scroll_steps = random.randint(2, 5)
+        for _ in range(scroll_steps):
+            if check_cancel:
+                check_cancel()
+            rx = random.randint(240, 1020)
+            ry = random.randint(180, 660)
+            delta_y = random.randint(220, 520) * random.choice([1, 1, 1, -1])
+            try:
+                page.mouse_move(rx, ry, steps=random.randint(3, 6))
+                page.mouse_wheel(rx, ry, delta_y)
+            except Exception:
+                page.evaluate(f"window.scrollBy(0, {delta_y})")
+            self._sleep_checked(random.uniform(0.8, 2.2), check_cancel)
+
+        # Occasionally click an organic SERP result natively (preserves Referer & Bing click telemetry)
+        if click_result_probability > 0 and random.random() < click_result_probability:
+            self._maybe_click_search_result(page, check_cancel)
+
+    def _wait_for_url_change(
+        self,
+        page: CDPPageClient,
+        prev_url: str,
+        timeout: float,
+        check_cancel: Callable[[], None] | None,
+    ) -> bool:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if check_cancel:
+                check_cancel()
+            cur_url = page.get_url()
+            if cur_url and cur_url != prev_url:
+                return True
+            time.sleep(0.2)
+        return False
+
+    def _wait_for_element_center(
+        self,
+        page: CDPPageClient,
+        selector: str,
+        timeout: float,
+        check_cancel: Callable[[], None] | None,
+    ) -> tuple[float, float] | None:
+        js = f"""
+        (() => {{
+            const el = document.querySelector({json.dumps(selector)});
+            if (!el) return null;
+            let r = el.getBoundingClientRect();
+            if (r.width <= 0 || r.height <= 0) return null;
+            if (r.top < 0 || r.bottom > window.innerHeight) {{
+                el.scrollIntoView({{block: 'center', behavior: 'instant'}});
+                r = el.getBoundingClientRect();
+            }}
+            return [r.left + r.width / 2, r.top + r.height / 2];
+        }})()
+        """
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if check_cancel:
+                check_cancel()
+            try:
+                pos = page.evaluate(js, timeout=4.0)
+                if isinstance(pos, list) and len(pos) == 2:
+                    return float(pos[0]), float(pos[1])
+            except Exception:
+                pass
+            time.sleep(0.25)
+        return None
+
+    def _maybe_click_search_result(
+        self,
+        page: CDPPageClient,
+        check_cancel: Callable[[], None] | None,
+    ) -> None:
+        try:
+            pick_idx = random.randint(0, 4)
+            js_locate = f"""
+            (() => {{
+                const links = Array.from(document.querySelectorAll('#b_results li.b_algo h2 a'))
+                    .filter(a => a.href && a.href.startsWith('http'));
+                if (!links.length) return null;
+                const idx = Math.min({pick_idx}, links.length - 1);
+                const el = links[idx];
+                el.scrollIntoView({{block: 'center'}});
+                const r = el.getBoundingClientRect();
+                if (r.width <= 0 || r.height <= 0) return null;
+                return [idx + 1, r.left + r.width / 2, r.top + r.height / 2];
+            }})()
+            """
+            found = page.evaluate(js_locate, timeout=5.0)
+            if not (isinstance(found, list) and len(found) == 3):
+                return
+            shown_idx, cx, cy = int(found[0]), float(found[1]), float(found[2])
+            before_ids = {t.get("id") for t in self._list_page_targets()}
+            before_url = page.get_url()
+
+            self.logger.info("拟人浏览：自然点击第 %d 条搜索结果", shown_idx)
+            page.mouse_click(cx, cy)
+            self._sleep_checked(random.uniform(3.5, 6.5), check_cancel)
+
+            after_targets = self._list_page_targets()
+            new_targets = [t for t in after_targets if t.get("id") not in before_ids]
+            if new_targets:
+                self._dwell_and_close_tabs(new_targets, check_cancel)
+            elif page.get_url() != before_url:
+                try:
+                    page.mouse_wheel(
+                        random.randint(260, 880),
+                        random.randint(200, 560),
+                        random.randint(220, 460),
+                    )
+                    self._sleep_checked(random.uniform(1.2, 2.5), check_cancel)
+                except Exception:
+                    pass
+                page.evaluate("window.history.back()", timeout=5.0)
+                page.wait_dom_ready(timeout=12.0)
+        except TaskCancelledError:
+            raise
+        except Exception as exc:
+            self.logger.debug("点击搜索结果时忽略非致命异常: %s", exc)
+
+    def _dwell_and_close_tabs(
+        self,
+        targets: list[dict[str, Any]],
+        check_cancel: Callable[[], None] | None,
+    ) -> None:
+        for nt in targets:
+            ws = nt.get("webSocketDebuggerUrl")
+            tid = str(nt.get("id", ""))
+            nt_tab: CDPPageClient | None = None
+            try:
+                if ws:
+                    nt_tab = CDPPageClient(str(ws), target_id=tid)
+                    nt_tab.wait_dom_ready(timeout=10.0)
+                    rx = random.randint(260, 880)
+                    ry = random.randint(200, 560)
+                    nt_tab.mouse_wheel(rx, ry, random.randint(200, 440))
+                    self._sleep_checked(random.uniform(1.2, 2.4), check_cancel)
+            except TaskCancelledError:
+                raise
+            except Exception:
+                pass
+            finally:
+                if nt_tab is not None:
+                    self._close_tab(nt_tab)
+                elif tid:
+                    try:
+                        http_request("GET", self._cdp_http_url(f"/json/close/{tid}"), timeout=3.0, bypass_proxy=True)
+                    except Exception:
+                        pass
+
+    def complete_daily_set_cards(
+        self,
+        cards: list[DailySetCard],
+        check_cancel: Callable[[], None] | None = None,
+        more_activity_cards: list[DailySetCard] | None = None,
+    ) -> int:
+        """Complete uncompleted Daily Set and More Activities cards via cn.bing.com Rewards flyout."""
+        tasks: list[tuple[str, DailySetCard]] = [
+            ("daily_set", c) for c in cards if not c.complete
+        ]
+        if more_activity_cards:
+            tasks.extend(("more_activities", c) for c in more_activity_cards if not c.complete)
+        if not tasks:
+            return 0
+
+        page = self.page
+        if check_cancel:
+            check_cancel()
+
+        ds_n = sum(1 for sec, _ in tasks if sec == "daily_set")
+        ma_n = sum(1 for sec, _ in tasks if sec == "more_activities")
+        self.logger.info(
+            "打开必应积分面板执行卡片任务（每日任务 %d 项，更多活动 %d 项）...",
+            ds_n,
+            ma_n,
+        )
+        attempted = 0
+        try:
+            page.navigate(REWARDS_FLYOUT_URL, wait_ready_timeout=25.0)
+            self._sleep_checked(random.uniform(2.5, 4.0), check_cancel)
+            self.check_page_health(page)
+
+            for idx, (section, card) in enumerate(tasks, start=1):
+                if check_cancel:
+                    check_cancel()
+                label_cn = "每日任务卡片" if section == "daily_set" else "更多活动卡片"
+                self.logger.info(
+                    "执行%s %d/%d：%s (%s)",
+                    label_cn,
+                    idx,
+                    len(tasks),
+                    card.title,
+                    card.offer_id,
+                )
+                before_ids = {t.get("id") for t in self._list_page_targets()}
+                clicked = self._click_flyout_card(
+                    page, card, section=section, before_target_ids=before_ids, check_cancel=check_cancel
+                )
+
+                if not clicked and card.destination:
+                    self.logger.info("积分面板未定位到该卡片，改为直接访问任务目标页...")
+                    tab = self._open_new_tab(card.destination)
+                    try:
+                        tab.wait_dom_ready(timeout=20.0)
+                        self._sleep_checked(random.uniform(4.0, 6.5), check_cancel)
+                        try:
+                            tab.mouse_wheel(
+                                random.randint(260, 880),
+                                random.randint(200, 560),
+                                random.randint(220, 480),
+                            )
+                            self._sleep_checked(random.uniform(1.2, 2.5), check_cancel)
+                        except Exception:
+                            pass
+                        clicked = True
+                    except TaskCancelledError:
+                        raise
+                    except Exception as exc:
+                        self.logger.warning("访问任务卡片目标页失败: %s", exc)
+                    finally:
+                        self._close_tab(tab)
+
+                if clicked:
+                    attempted += 1
+                self._sleep_checked(random.uniform(2.0, 4.0), check_cancel)
+                # Refresh flyout lightly between cards if more remain so completion badges update
+                if idx < len(tasks):
+                    try:
+                        page.navigate(REWARDS_FLYOUT_URL, wait_ready_timeout=20.0)
+                        self._sleep_checked(random.uniform(1.5, 2.5), check_cancel)
+                    except Exception:
+                        pass
+        finally:
+            # Always return main tab to cn.bing.com so subsequent PC Search starts cleanly
+            try:
+                if not page.is_closed:
+                    page.navigate(BING_CN_URL, wait_ready_timeout=20.0)
+            except Exception:
+                pass
+
+        return attempted
+
+    def _click_flyout_card(
+        self,
+        page: CDPPageClient,
+        card: DailySetCard,
+        section: str,
+        before_target_ids: set[Any],
+        check_cancel: Callable[[], None] | None,
+    ) -> bool:
+        dest_prefix = (card.destination or "").split("&")[0][:90]
+        js_locator_body = f"""
+            const offerId = {json.dumps(card.offer_id)};
+            const title = {json.dumps(card.title)};
+            const destPrefix = {json.dumps(dest_prefix)};
+            const section = {json.dumps(section)};
+
+            const isUncompleted = (div) => {{
+                const aria = (div.getAttribute('aria-label') || '').toLowerCase();
+                if (aria.includes('is completed')) return false;
+                const pc = div.querySelector('.pc');
+                if (pc && pc.classList.contains('complete')) return false;
+                if (aria.includes('not completed')) return true;
+                return Boolean(pc && !pc.classList.contains('complete'));
+            }};
+
+            const hasPositivePoints = (div) => {{
+                const pt = div.querySelector('.point_cont');
+                if (!pt) return false;
+                const digits = (pt.innerText || pt.textContent || '').replace(/[^\\d]/g, '');
+                return Boolean(digits && Number(digits) > 0);
+            }};
+
+            let promos = [];
+            if (section === 'daily_set') {{
+                const container = document.querySelector('.flyout_control_threeOffers');
+                promos = Array.from((container || document).querySelectorAll('.promo_cont'));
+            }} else {{
+                promos = Array.from(document.querySelectorAll('.promo_cont')).filter(
+                    d => !d.closest('.flyout_control_threeOffers') && hasPositivePoints(d)
+                );
+            }}
+
+            const uncompPromos = promos.filter(isUncompleted);
+            const pool = uncompPromos.length ? uncompPromos : promos;
+
+            // Priority 1: match offerId in link href
+            let targetLink = pool
+                .map(d => d.querySelector('a[href]'))
+                .find(a => a && offerId && (a.href || '').includes(offerId));
+
+            // Priority 2: match title in card text (localized Chinese title matches directly for More Activities!)
+            if (!targetLink && title) {{
+                const matchedDiv = pool.find(d => (d.innerText || '').includes(title));
+                if (matchedDiv) targetLink = matchedDiv.querySelector('a[href]');
+            }}
+
+            // Priority 3: match destination URL prefix
+            if (!targetLink && destPrefix) {{
+                const matchedDiv = pool.find(d => {{
+                    const a = d.querySelector('a[href]');
+                    return a && (a.href || '').startsWith(destPrefix);
+                }});
+                if (matchedDiv) targetLink = matchedDiv.querySelector('a[href]');
+            }}
+
+            // Priority 4: first uncompleted card in the target section
+            if (!targetLink && uncompPromos.length) {{
+                targetLink = uncompPromos[0].querySelector('a[href]');
+            }}
+
+            // Legacy rewards.bing.com fallback
+            if (!targetLink && offerId) {{
+                targetLink = document.querySelector(`a[data-bi-id*="${{offerId}}"], [data-bi-id*="${{offerId}}"] a, a[href*="${{offerId}}"]`);
+            }}
+        """
+        js_find_and_scroll = f"""
+        (() => {{
+            {js_locator_body}
+            if (!targetLink) return null;
+            targetLink.scrollIntoView({{block: 'center', behavior: 'instant'}});
+            return (targetLink.innerText || '').trim().slice(0, 60);
+        }})()
+        """
+        js_get_center = f"""
+        (() => {{
+            {js_locator_body}
+            if (!targetLink) return null;
+            const r = targetLink.getBoundingClientRect();
+            if (r.width <= 0 || r.height <= 0) return null;
+            return [r.left + r.width / 2, r.top + r.height / 2];
+        }})()
+        """
+        try:
+            label = page.evaluate(js_find_and_scroll, timeout=5.0)
+            if label is None:
+                return False
+            self._sleep_checked(0.3, check_cancel)
+            pos = page.evaluate(js_get_center, timeout=5.0)
+            if not (isinstance(pos, list) and len(pos) == 2):
+                return False
+            page.mouse_click(float(pos[0]), float(pos[1]))
+        except TaskCancelledError:
+            raise
+        except Exception as exc:
+            self.logger.debug("点击积分面板卡片失败 (%s): %s", card.offer_id, exc)
+            return False
+
+        self._sleep_checked(random.uniform(4.0, 6.5), check_cancel)
+
+        # Close any newly opened tab created by clicking the card (safe cleanup)
+        after_targets = self._list_page_targets()
+        new_targets = [t for t in after_targets if t.get("id") not in before_target_ids]
+        if new_targets:
+            self._dwell_and_close_tabs(new_targets, check_cancel)
+        return True
+
+    def capture_mobile_oauth_code(
+        self,
+        timeout_seconds: int = 240,
+        check_cancel: Callable[[], None] | None = None,
+    ) -> str:
+        """Open Microsoft Mobile OAuth page in dedicated Edge and wait for redirect code."""
+        auth_url = build_mobile_oauth_authorize_url()
+        self.start(force_visible=True)
+        oauth_tab = self._open_new_tab(auth_url)
+        try:
+            self.logger.info("已打开微软移动端 OAuth 授权页面，请在弹出的 Edge 窗口中完成登录确认...")
+            deadline = time.monotonic() + timeout_seconds
+            while time.monotonic() < deadline:
+                if check_cancel:
+                    check_cancel()
+                # Check target list URLs (captures oauth20_desktop.srf even before DOM scripts run)
+                targets = self._list_page_targets()
+                matching = [t for t in targets if t.get("id") == oauth_tab.target_id]
+                if not matching:
+                    raise RuntimeError("授权窗口被提前关闭，未获取到授权码。")
+                current_url = str(matching[0].get("url", ""))
+                code = extract_oauth_code_from_url(current_url)
+                if code:
+                    return code
+                time.sleep(0.4)
+            raise TimeoutError("等待移动端 OAuth 授权超时，请重试。")
+        finally:
+            self._close_tab(oauth_tab)

@@ -1,0 +1,34 @@
+# Runtime private data (NEVER commit cookies, OAuth tokens, DB, or personal config!)
+data/
+logs/
+*.db
+*.sqlite
+*.sqlite3
+*.bin
+*.log
+*.log.*
+config.json
+oauth_token*
+
+# Python caches & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# Secrets & OS junk
+.env
+.env.*
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*.tmp

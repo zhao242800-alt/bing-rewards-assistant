@@ -1,0 +1,1124 @@
+"""Task orchestrator coordinating Mobile Check-in/Reading, PC Search, Cooldown, and Resume."""
+
+from __future__ import annotations
+
+import logging
+import random
+import threading
+import time
+from dataclasses import dataclass
+from typing import Callable
+
+from .config import AppConfig
+from .exceptions import (
+    HumanVerificationRequiredError,
+    InterventionRequiredError,
+    LoginRequiredError,
+    OAuthRequiredError,
+    TaskCancelledError,
+)
+from .mobile_rewards import MobileRewardsClient
+from .pc_search import EdgeBrowserSession, PcPointsProgress
+from .query_provider import QueryProvider
+from .state_store import DailyState, StateStore
+from .token_store import TokenStore
+
+
+@dataclass
+class TaskSnapshot:
+    """Thread-safe snapshot of current task status for GUI and System Tray."""
+
+    status: str = "IDLE"  # IDLE | RUNNING | COOLDOWN | PAUSED | WAITING_USER | COMPLETED | ERROR
+    status_detail: str = "等待启动"
+    total_balance: int = 0
+    pc_points: int = 0
+    pc_max_points: int = 60
+    pc_target_points: int = 60
+    pc_searches_done: int = 0
+    daily_set_done: int = 0
+    daily_set_total: int = 3
+    daily_set_points: int = 0
+    daily_set_max_points: int = 30
+    more_act_done: int = 0
+    more_act_total: int = 0
+    more_act_points: int = 0
+    more_act_max_points: int = 0
+    mobile_checkin_done: bool = False
+    mobile_checkin_streak: int = 0
+    mobile_read_count: int = 0
+    mobile_read_max_count: int = 10
+    mobile_read_points: int = 0
+    mobile_read_max_points: int = 30
+    cooldown_remaining_sec: int = 0
+    intervention_reason: str = ""
+    intervention_message: str = ""
+    oauth_connected: bool = False
+
+
+class RewardsOrchestrator:
+    """Runs daily PC Search + Mobile Check-in + Mobile 10 Reads with adaptive 5-8m cooldown."""
+
+    def __init__(
+        self,
+        get_config: Callable[[], AppConfig],
+        state_store: StateStore,
+        token_store: TokenStore,
+        logger: logging.Logger,
+        on_snapshot: Callable[[TaskSnapshot], None],
+        on_notify: Callable[[str, str], None],
+    ) -> None:
+        self._get_config = get_config
+        self.state_store = state_store
+        self.token_store = token_store
+        self.logger = logger
+        self._on_snapshot = on_snapshot
+        self._on_notify = on_notify
+
+        self._lock = threading.Lock()
+        self._worker: threading.Thread | None = None
+        self._stop_event = threading.Event()
+        self._pause_event = threading.Event()  # set = paused
+        self._intervention_event = threading.Event()  # set = user acknowledged/resolved
+        self._skip_mobile_flag = False
+        self._browser: EdgeBrowserSession | None = None
+
+        self._snapshot = self._build_initial_snapshot()
+
+    def _build_initial_snapshot(self) -> TaskSnapshot:
+        cfg = self._get_config()
+        daily = self.state_store.get_daily_state()
+        target_pc = self._compute_pc_target(cfg, daily, daily.pc_max_points)
+        return TaskSnapshot(
+            status="COMPLETED" if daily.completed else "IDLE",
+            status_detail="今日任务已完成" if daily.completed else "就绪",
+            pc_points=daily.pc_points,
+            pc_max_points=daily.pc_max_points,
+            pc_target_points=target_pc,
+            pc_searches_done=daily.pc_searches_done,
+            daily_set_done=daily.daily_set_done,
+            daily_set_total=daily.daily_set_total,
+            daily_set_points=daily.daily_set_points,
+            daily_set_max_points=daily.daily_set_max_points,
+            more_act_done=daily.more_act_done,
+            more_act_total=daily.more_act_total,
+            more_act_points=daily.more_act_points,
+            more_act_max_points=daily.more_act_max_points,
+            mobile_checkin_done=daily.mobile_checkin_done,
+            mobile_read_count=daily.mobile_read_count,
+            mobile_read_max_count=cfg.mobile_read_target_count,
+            mobile_read_points=daily.mobile_read_points,
+            mobile_read_max_points=daily.mobile_read_max_points,
+            oauth_connected=self.token_store.exists(),
+        )
+
+    def get_snapshot(self) -> TaskSnapshot:
+        with self._lock:
+            return TaskSnapshot(**self._snapshot.__dict__)
+
+    def _emit_snapshot(self, **updates) -> None:
+        with self._lock:
+            for k, v in updates.items():
+                setattr(self._snapshot, k, v)
+            snap = TaskSnapshot(**self._snapshot.__dict__)
+        self._on_snapshot(snap)
+
+    def is_running(self) -> bool:
+        return self._worker is not None and self._worker.is_alive()
+
+    def start(self) -> bool:
+        """Start the daily task workflow in a background thread."""
+        if self.is_running():
+            return False
+        self._stop_event.clear()
+        self._pause_event.clear()
+        self._intervention_event.clear()
+        self._skip_mobile_flag = False
+        self._worker = threading.Thread(target=self._run_safe, name="RewardsWorker", daemon=True)
+        self._worker.start()
+        return True
+
+    def stop(self) -> None:
+        """Request immediate graceful stop."""
+        self._stop_event.set()
+        self._pause_event.clear()
+        self._intervention_event.set()
+        self.logger.info("收到停止指令，正在安全中止任务...")
+
+    def toggle_pause(self) -> bool:
+        """Pause or resume running task. Returns True if now paused."""
+        if not self.is_running():
+            return False
+        if self._pause_event.is_set():
+            self._pause_event.clear()
+            self.logger.info("任务已恢复继续执行。")
+            self._emit_snapshot(status="RUNNING", status_detail="继续执行中")
+            return False
+        self._pause_event.set()
+        self.logger.info("任务已暂停。")
+        self._emit_snapshot(status="PAUSED", status_detail="已暂停，点击继续恢复")
+        return True
+
+    def resume_after_intervention(self, skip_mobile: bool = False) -> None:
+        """Signal that the user resolved login/OAuth/CAPTCHA and task may continue."""
+        if skip_mobile:
+            self._skip_mobile_flag = True
+        self._pause_event.clear()
+        self._intervention_event.set()
+
+    def run_oauth_authorization_async(self, on_done: Callable[[bool, str], None] | None = None) -> None:
+        """Open Edge to perform one-click Microsoft Mobile OAuth authorization."""
+
+        def _worker() -> None:
+            cfg = self._get_config()
+            mobile_client = MobileRewardsClient(
+                self.token_store, self.logger, bypass_proxy=cfg.bypass_proxy
+            )
+            own_browser = self._browser is None
+            browser = self._browser or EdgeBrowserSession(cfg, self.logger)
+            try:
+                code = browser.capture_mobile_oauth_code(timeout_seconds=240)
+                mobile_client.exchange_code_for_token(code)
+                self._emit_snapshot(oauth_connected=True)
+                msg = "移动端 OAuth 授权成功，令牌已加密保存！"
+                self._on_notify("授权成功", msg)
+                if self._snapshot.status == "WAITING_USER" and self._snapshot.intervention_reason == "oauth_required":
+                    self.resume_after_intervention(skip_mobile=False)
+                if on_done:
+                    on_done(True, msg)
+            except Exception as exc:
+                err = f"移动端 OAuth 授权未完成: {exc}"
+                self.logger.error(err)
+                if on_done:
+                    on_done(False, err)
+            finally:
+                if own_browser:
+                    browser.close()
+
+        threading.Thread(target=_worker, name="OAuthHelper", daemon=True).start()
+
+    def open_manual_login_browser_async(self) -> None:
+        """Launch the dedicated Edge window on cn.bing.com for first-time manual sign-in."""
+
+        def _worker() -> None:
+            if self.is_running():
+                self.logger.info("任务正在运行中，请直接在当前已打开的 Edge 窗口中登录。")
+                return
+            cfg = self._get_config()
+            browser = EdgeBrowserSession(cfg, self.logger)
+            try:
+                page = browser.start(force_visible=True)
+                page.navigate("https://cn.bing.com/", wait_ready_timeout=25.0)
+                self.logger.info("已打开专属 Edge 窗口。完成微软账号登录后直接关闭该浏览器窗口即可保存登录态。")
+                # Keep browser alive until user closes it manually
+                while browser.is_page_open():
+                    time.sleep(0.5)
+                self.logger.info("手动登录窗口已关闭，专属登录态已持久化。")
+            except Exception as exc:
+                self.logger.error("打开手动登录窗口失败: %s", exc)
+            finally:
+                browser.close()
+
+        threading.Thread(target=_worker, name="ManualLoginHelper", daemon=True).start()
+
+    def refresh_mobile_status_async(self, quiet_if_no_token: bool = False) -> None:
+        """Query live balance, PC search, Daily Set, mobile check-in, and reading progress."""
+
+        def _worker() -> None:
+            cfg = self._get_config()
+            client = MobileRewardsClient(self.token_store, self.logger, bypass_proxy=cfg.bypass_proxy)
+            if not client.has_token():
+                self._emit_snapshot(oauth_connected=False)
+                if not quiet_if_no_token:
+                    self.logger.info("尚未授权移动端 OAuth，无法自动刷新积分。")
+                return
+            try:
+                prog = client.get_progress()
+                daily = self.state_store.get_daily_state()
+                daily.mobile_checkin_done = prog.checkin_done
+                daily.mobile_read_count = prog.read_count
+                daily.mobile_read_points = prog.read_points
+                daily.mobile_read_max_points = prog.read_max_points
+                if prog.daily_set_total_count > 0:
+                    daily.daily_set_done = prog.daily_set_done_count
+                    daily.daily_set_total = prog.daily_set_total_count
+                    daily.daily_set_points = prog.daily_set_points
+                    daily.daily_set_max_points = prog.daily_set_max_points
+                daily.more_act_done = prog.more_activities_done_count
+                daily.more_act_total = prog.more_activities_total_count
+                daily.more_act_points = prog.more_activities_points
+                daily.more_act_max_points = prog.more_activities_max_points
+                snap_updates = {
+                    "oauth_connected": True,
+                    "total_balance": prog.balance,
+                    "mobile_checkin_done": prog.checkin_done,
+                    "mobile_checkin_streak": prog.checkin_streak,
+                    "mobile_read_count": prog.read_count,
+                    "mobile_read_max_count": prog.read_max_count,
+                    "mobile_read_points": prog.read_points,
+                    "mobile_read_max_points": prog.read_max_points,
+                    "daily_set_done": daily.daily_set_done,
+                    "daily_set_total": daily.daily_set_total,
+                    "daily_set_points": daily.daily_set_points,
+                    "daily_set_max_points": daily.daily_set_max_points,
+                    "more_act_done": daily.more_act_done,
+                    "more_act_total": daily.more_act_total,
+                    "more_act_points": daily.more_act_points,
+                    "more_act_max_points": daily.more_act_max_points,
+                }
+                if prog.pc_points is not None:
+                    daily.pc_points = prog.pc_points
+                    if prog.pc_max_points:
+                        daily.pc_max_points = prog.pc_max_points
+                    snap_updates["pc_points"] = daily.pc_points
+                    snap_updates["pc_max_points"] = daily.pc_max_points
+                    snap_updates["pc_target_points"] = self._compute_pc_target(
+                        cfg, daily, daily.pc_max_points
+                    )
+
+                # Mark today completed immediately if all enabled tasks are already done
+                pc_ok = (not cfg.enable_pc_search) or (
+                    prog.pc_points is not None
+                    and daily.pc_points >= self._compute_pc_target(cfg, daily, daily.pc_max_points)
+                )
+                ds_ok = (not cfg.enable_daily_set) or (
+                    daily.daily_set_total == 0 or daily.daily_set_done >= daily.daily_set_total
+                )
+                ma_ok = (not cfg.enable_more_activities) or (
+                    daily.more_act_total == 0 or daily.more_act_done >= daily.more_act_total
+                )
+                ci_ok = (not cfg.enable_mobile_checkin) or daily.mobile_checkin_done
+                rd_ok = (
+                    (not cfg.enable_mobile_read)
+                    or daily.mobile_read_count >= cfg.mobile_read_target_count
+                    or daily.mobile_read_points >= daily.mobile_read_max_points
+                )
+                if pc_ok and ds_ok and ma_ok and ci_ok and rd_ok and not self.is_running():
+                    daily.completed = True
+                    snap_updates["status"] = "COMPLETED"
+                    snap_updates["status_detail"] = "今日任务已完成"
+
+                self.state_store.save_daily_state(daily)
+                self._emit_snapshot(**snap_updates)
+                more_str = (
+                    f" | 更多活动={daily.more_act_done}/{daily.more_act_total}({daily.more_act_points}/{daily.more_act_max_points}分)"
+                    if daily.more_act_total > 0
+                    else ""
+                )
+                self.logger.info(
+                    "已刷新积分进度：总余额=%d | PC搜索=%s | 每日任务=%d/%d(%d/%d分)%s | 移动端签到=%s(连续%d天) | 移动端阅读=%d/%d分(%d/%d次)",
+                    prog.balance,
+                    f"{daily.pc_points}/{daily.pc_max_points}分" if prog.pc_points is not None else "未知",
+                    daily.daily_set_done,
+                    daily.daily_set_total,
+                    daily.daily_set_points,
+                    daily.daily_set_max_points,
+                    more_str,
+                    "已完成" if prog.checkin_done else "未完成",
+                    prog.checkin_streak,
+                    prog.read_points,
+                    prog.read_max_points,
+                    prog.read_count,
+                    prog.read_max_count,
+                )
+            except Exception as exc:
+                self.logger.warning("刷新积分进度失败: %s", exc)
+
+        threading.Thread(target=_worker, name="RefreshStatusHelper", daemon=True).start()
+
+    def _check_control(self) -> None:
+        """Check stop/pause flags; blocks cleanly while paused."""
+        if self._stop_event.is_set():
+            raise TaskCancelledError()
+        while self._pause_event.is_set():
+            if self._stop_event.is_set():
+                raise TaskCancelledError()
+            time.sleep(0.2)
+
+    def _interruptible_sleep(
+        self,
+        seconds: float,
+        status: str | None = None,
+        detail_prefix: str = "",
+        show_cooldown_timer: bool = False,
+    ) -> None:
+        end = time.monotonic() + max(0.0, seconds)
+        last_sec = -1
+        while True:
+            self._check_control()
+            rem = end - time.monotonic()
+            if rem <= 0:
+                break
+            rem_int = int(rem) + 1
+            if show_cooldown_timer and rem_int != last_sec:
+                last_sec = rem_int
+                mm, ss = divmod(rem_int, 60)
+                self._emit_snapshot(
+                    status=status or "COOLDOWN",
+                    status_detail=f"{detail_prefix} 剩余 {mm:02d}:{ss:02d}",
+                    cooldown_remaining_sec=rem_int,
+                )
+            time.sleep(min(0.25, rem))
+        if show_cooldown_timer:
+            self._emit_snapshot(cooldown_remaining_sec=0)
+
+    def _wait_for_user_intervention(self, err: InterventionRequiredError) -> None:
+        self.logger.warning("需要人工处理 [%s]: %s", err.reason, err.message)
+        if self._browser is not None:
+            self._browser.restore_window()
+        self._intervention_event.clear()
+        self._emit_snapshot(
+            status="WAITING_USER",
+            status_detail="已暂停，等待人工处理",
+            intervention_reason=err.reason,
+            intervention_message=err.message,
+        )
+        self._on_notify("必应积分助手需要人工处理", err.message)
+
+        while not self._intervention_event.is_set():
+            if self._stop_event.is_set():
+                raise TaskCancelledError()
+            time.sleep(0.25)
+
+        self._check_control()
+        if self._browser is not None:
+            self._browser.apply_window_mode(self._get_config().edge_window_mode)
+        self._emit_snapshot(
+            status="RUNNING",
+            status_detail="已恢复执行",
+            intervention_reason="",
+            intervention_message="",
+        )
+
+    def _compute_pc_target(self, cfg: AppConfig, daily: DailyState, detected_max: int) -> int:
+        base_cap = cfg.pc_target_points_override if cfg.pc_target_points_override > 0 else detected_max
+        if base_cap <= 0:
+            base_cap = cfg.pc_fallback_max_points
+
+        if cfg.random_slack_enabled:
+            if daily.slack_searches < 0:
+                if random.random() < cfg.random_slack_probability:
+                    daily.slack_searches = random.randint(1, cfg.random_slack_max_searches)
+                else:
+                    daily.slack_searches = 0
+                self.state_store.save_daily_state(daily)
+            slack_pts = daily.slack_searches * cfg.pc_points_per_search
+            return max(cfg.pc_points_per_search, base_cap - slack_pts)
+        return base_cap
+
+    def _run_safe(self) -> None:
+        cfg = self._get_config()
+        self.state_store.prune_old_queries()
+        self.state_store.prune_old_daily_states()
+        daily = self.state_store.get_daily_state()
+
+        self._emit_snapshot(
+            status="RUNNING",
+            status_detail="正在初始化今日任务...",
+            intervention_reason="",
+            intervention_message="",
+            oauth_connected=self.token_store.exists(),
+        )
+        self.logger.info("===== 开始执行每日任务 (%s) =====", daily.day)
+
+        try:
+            # Phase 1: Mobile daily check-in & 10 article reads (also snapshots Daily Set, More Activities & PC status)
+            daily_set_cards = []
+            more_activity_cards = []
+            dapi_refreshed = False
+            if (
+                cfg.enable_mobile_checkin
+                or cfg.enable_mobile_read
+                or cfg.enable_daily_set
+                or cfg.enable_more_activities
+            ):
+                daily_set_cards, more_activity_cards, dapi_refreshed = self._run_mobile_phase(cfg, daily)
+
+            # Phase 2: Daily Set + More Activities + PC humanized search (reusing one Edge session only if needed)
+            if cfg.enable_daily_set or cfg.enable_more_activities or cfg.enable_pc_search:
+                self._run_browser_phases(
+                    cfg,
+                    daily,
+                    daily_set_cards,
+                    more_activity_cards,
+                    dapi_refreshed=dapi_refreshed,
+                )
+
+            # Check overall completion
+            daily = self.state_store.get_daily_state(daily.day)
+            pc_ok = (not cfg.enable_pc_search) or (
+                daily.pc_points >= self._compute_pc_target(cfg, daily, daily.pc_max_points)
+            )
+            daily_set_ok = (not cfg.enable_daily_set) or (
+                daily.daily_set_total == 0 or daily.daily_set_done >= daily.daily_set_total
+            )
+            more_act_ok = (not cfg.enable_more_activities) or (
+                daily.more_act_total == 0 or daily.more_act_done >= daily.more_act_total
+            )
+            checkin_ok = (not cfg.enable_mobile_checkin) or daily.mobile_checkin_done or self._skip_mobile_flag
+            read_ok = (
+                (not cfg.enable_mobile_read)
+                or daily.mobile_read_count >= cfg.mobile_read_target_count
+                or daily.mobile_read_points >= daily.mobile_read_max_points
+                or self._skip_mobile_flag
+            )
+            if pc_ok and daily_set_ok and more_act_ok and checkin_ok and read_ok:
+                daily.completed = True
+                daily.cooldown_until = 0.0
+                self.state_store.save_daily_state(daily)
+                more_summary = (
+                    f" | 更多活动 {daily.more_act_done}/{daily.more_act_total}项"
+                    if daily.more_act_total > 0
+                    else ""
+                )
+                summary = (
+                    f"PC搜索 {daily.pc_points}/{daily.pc_max_points}分 | "
+                    f"每日任务 {daily.daily_set_done}/{daily.daily_set_total}项{more_summary} | "
+                    f"移动端签到 {'已完成' if daily.mobile_checkin_done else '未完成'} | "
+                    f"移动端阅读 {daily.mobile_read_points}/{daily.mobile_read_max_points}分"
+                )
+                self.logger.info("今日任务全部完成！%s", summary)
+                self._emit_snapshot(status="COMPLETED", status_detail="今日任务已完成")
+                self._on_notify("必应积分任务完成", summary)
+            else:
+                self._emit_snapshot(status="IDLE", status_detail="本轮执行结束")
+        except TaskCancelledError:
+            self.logger.info("任务已被用户安全停止。")
+            self._emit_snapshot(
+                status="IDLE",
+                status_detail="已停止（当日进度已保存，可随时续跑）",
+                cooldown_remaining_sec=0,
+                intervention_reason="",
+                intervention_message="",
+            )
+        except Exception as exc:
+            if self._stop_event.is_set():
+                self.logger.info("任务已被用户安全停止。")
+                self._emit_snapshot(
+                    status="IDLE",
+                    status_detail="已停止（当日进度已保存，可随时续跑）",
+                    cooldown_remaining_sec=0,
+                    intervention_reason="",
+                    intervention_message="",
+                )
+            else:
+                self.logger.exception("任务执行发生未预期异常: %s", exc)
+                self._emit_snapshot(status="ERROR", status_detail=f"异常: {exc}")
+                self._on_notify("必应积分助手异常", str(exc))
+        finally:
+            if self._browser is not None:
+                self._browser.close()
+                self._browser = None
+
+    def _run_mobile_phase(self, cfg: AppConfig, daily: DailyState):
+        client = MobileRewardsClient(
+            self.token_store, self.logger, bypass_proxy=cfg.bypass_proxy
+        )
+
+        # If only daily_set/more_activities is enabled and OAuth isn't set up, don't block on OAuth
+        need_oauth = cfg.enable_mobile_checkin or cfg.enable_mobile_read
+        if not need_oauth and not client.has_token():
+            return [], [], False
+
+        while True:
+            self._check_control()
+            if self._skip_mobile_flag:
+                self.logger.info("已按用户要求跳过本次移动端任务。")
+                return [], [], False
+            try:
+                self._emit_snapshot(status="RUNNING", status_detail="正在查询实时积分与每日任务状态...")
+                prog = client.get_progress()
+                daily.mobile_checkin_done = prog.checkin_done
+                daily.mobile_read_count = prog.read_count
+                daily.mobile_read_points = prog.read_points
+                daily.mobile_read_max_points = prog.read_max_points
+                if prog.daily_set_total_count > 0:
+                    daily.daily_set_done = prog.daily_set_done_count
+                    daily.daily_set_total = prog.daily_set_total_count
+                    daily.daily_set_points = prog.daily_set_points
+                    daily.daily_set_max_points = prog.daily_set_max_points
+                daily.more_act_done = prog.more_activities_done_count
+                daily.more_act_total = prog.more_activities_total_count
+                daily.more_act_points = prog.more_activities_points
+                daily.more_act_max_points = prog.more_activities_max_points
+                if prog.pc_points is not None:
+                    daily.pc_points = prog.pc_points
+                    if prog.pc_max_points:
+                        daily.pc_max_points = prog.pc_max_points
+                self.state_store.save_daily_state(daily)
+                self._emit_snapshot(
+                    oauth_connected=True,
+                    total_balance=prog.balance,
+                    pc_points=daily.pc_points,
+                    pc_max_points=daily.pc_max_points,
+                    pc_target_points=self._compute_pc_target(cfg, daily, daily.pc_max_points),
+                    daily_set_done=daily.daily_set_done,
+                    daily_set_total=daily.daily_set_total,
+                    daily_set_points=daily.daily_set_points,
+                    daily_set_max_points=daily.daily_set_max_points,
+                    more_act_done=daily.more_act_done,
+                    more_act_total=daily.more_act_total,
+                    more_act_points=daily.more_act_points,
+                    more_act_max_points=daily.more_act_max_points,
+                    mobile_checkin_done=prog.checkin_done,
+                    mobile_checkin_streak=prog.checkin_streak,
+                    mobile_read_count=prog.read_count,
+                    mobile_read_max_count=prog.read_max_count,
+                    mobile_read_points=prog.read_points,
+                    mobile_read_max_points=prog.read_max_points,
+                )
+
+                # 1. Daily check-in (strictly verify points/server state before marking done)
+                if cfg.enable_mobile_checkin:
+                    if prog.checkin_done:
+                        self.logger.info("移动端每日签到今日已完成（连续 %d 天）。", prog.checkin_streak)
+                    else:
+                        self._emit_snapshot(status="RUNNING", status_detail="正在执行移动端每日签到...")
+                        before_balance = prog.balance
+                        ok, pts = client.perform_daily_checkin(country=prog.country)
+                        verified_done = False
+                        verified_pts = pts
+                        verified_streak = prog.checkin_streak
+                        verified_balance = before_balance
+
+                        if ok and pts > 0:
+                            verified_done = True
+                            verified_balance = before_balance + pts
+                            try:
+                                self._interruptible_sleep(1.5)
+                                fresh = client.get_progress()
+                                verified_balance = fresh.balance
+                                if fresh.checkin_streak > 0:
+                                    verified_streak = fresh.checkin_streak
+                            except Exception:
+                                pass
+                        elif ok:
+                            # HTTP 200 with +0 points: re-query /dapi/me to verify whether Microsoft actually credited it
+                            try:
+                                self._interruptible_sleep(2.0)
+                                fresh = client.get_progress()
+                                verified_balance = fresh.balance
+                                delta = max(0, fresh.balance - before_balance)
+                                if fresh.checkin_done or delta > 0:
+                                    verified_done = True
+                                    verified_pts = max(fresh.checkin_points_today, delta)
+                                    verified_streak = fresh.checkin_streak
+                            except Exception as exc:
+                                self.logger.warning("签到后复查服务端状态失败: %s", exc)
+
+                        if verified_done:
+                            daily.mobile_checkin_done = True
+                            self.state_store.save_daily_state(daily)
+                            self._emit_snapshot(
+                                mobile_checkin_done=True,
+                                mobile_checkin_streak=verified_streak,
+                                total_balance=verified_balance,
+                            )
+                            self.logger.info(
+                                "移动端每日签到成功（+%d 分%s）。",
+                                verified_pts,
+                                f"，连续 {verified_streak} 天" if verified_streak > 0 else "",
+                            )
+                        else:
+                            daily.mobile_checkin_done = False
+                            self.state_store.save_daily_state(daily)
+                            self._emit_snapshot(mobile_checkin_done=False)
+                            self.logger.warning(
+                                "移动端每日签到未生效（接口返回 +%d 分，且服务端确认今日仍未签到），请稍后重试或在必应 App 核实。",
+                                pts,
+                            )
+
+                # 2. 10-article Read-to-Earn
+                if cfg.enable_mobile_read:
+                    target_reads = min(cfg.mobile_read_target_count, prog.read_max_count)
+                    if prog.read_points >= prog.read_max_points or prog.read_count >= target_reads:
+                        self.logger.info(
+                            "移动端阅读今日已达标 (%d/%d分，%d/%d次)。",
+                            prog.read_points,
+                            prog.read_max_points,
+                            prog.read_count,
+                            target_reads,
+                        )
+                    else:
+                        self.logger.info(
+                            "开始移动端阅读任务：当前 %d/%d次 (%d/%d分)，offer=%s",
+                            prog.read_count,
+                            target_reads,
+                            prog.read_points,
+                            prog.read_max_points,
+                            prog.read_offer_id,
+                        )
+                        stagnant_reads = 0
+                        while (
+                            daily.mobile_read_count < target_reads
+                            and daily.mobile_read_points < daily.mobile_read_max_points
+                        ):
+                            self._check_control()
+                            next_idx = daily.mobile_read_count + 1
+                            self._emit_snapshot(
+                                status="RUNNING",
+                                status_detail=f"正在模拟移动端阅读第 {next_idx}/{target_reads} 篇...",
+                            )
+                            ok, pts = client.perform_single_read(
+                                offer_id=prog.read_offer_id,
+                                country=prog.country,
+                            )
+                            if ok and pts > 0:
+                                stagnant_reads = 0
+                                daily.mobile_read_points = min(
+                                    daily.mobile_read_max_points, daily.mobile_read_points + pts
+                                )
+                                daily.mobile_read_count = min(
+                                    target_reads,
+                                    max(daily.mobile_read_count + 1, daily.mobile_read_points // max(1, prog.read_points_per_article)),
+                                )
+                                self.logger.info(
+                                    "移动端阅读第 %d/%d 篇完成 (+%d分，累计 %d/%d分)",
+                                    daily.mobile_read_count,
+                                    target_reads,
+                                    pts,
+                                    daily.mobile_read_points,
+                                    daily.mobile_read_max_points,
+                                )
+                            else:
+                                # Re-read live server status to check if already credited/capped
+                                fresh = client.get_progress()
+                                if fresh.read_points > daily.mobile_read_points:
+                                    stagnant_reads = 0
+                                    daily.mobile_read_points = fresh.read_points
+                                    daily.mobile_read_count = fresh.read_count
+                                else:
+                                    stagnant_reads += 1
+                                    self.logger.info(
+                                        "本次移动端阅读未新增积分 (连续 %d 次)，当前 %d/%d分",
+                                        stagnant_reads,
+                                        fresh.read_points,
+                                        fresh.read_max_points,
+                                    )
+                                    if fresh.read_points >= fresh.read_max_points or stagnant_reads >= 3:
+                                        daily.mobile_read_points = fresh.read_points
+                                        daily.mobile_read_count = fresh.read_count
+                                        break
+
+                            self.state_store.save_daily_state(daily)
+                            self._emit_snapshot(
+                                mobile_read_count=daily.mobile_read_count,
+                                mobile_read_max_count=target_reads,
+                                mobile_read_points=daily.mobile_read_points,
+                                mobile_read_max_points=daily.mobile_read_max_points,
+                            )
+
+                            if (
+                                daily.mobile_read_count < target_reads
+                                and daily.mobile_read_points < daily.mobile_read_max_points
+                            ):
+                                wait_sec = random.uniform(cfg.read_delay_min_sec, cfg.read_delay_max_sec)
+                                self._emit_snapshot(
+                                    status="RUNNING",
+                                    status_detail=f"阅读间隔等待 {wait_sec:.0f} 秒...",
+                                )
+                                self._interruptible_sleep(wait_sec)
+                return list(prog.daily_set_cards), list(prog.more_activity_cards), True
+            except OAuthRequiredError as err:
+                self._emit_snapshot(oauth_connected=False)
+                if not need_oauth:
+                    return [], [], False
+                self._wait_for_user_intervention(err)
+
+    def _run_browser_phases(
+        self,
+        cfg: AppConfig,
+        daily: DailyState,
+        daily_set_cards: list,
+        more_activity_cards: list,
+        dapi_refreshed: bool = False,
+    ) -> None:
+        """Run Daily Set, More Activities, and PC Search in one Edge session, skipping Edge if already full."""
+        pending_daily = [c for c in daily_set_cards if not c.complete] if cfg.enable_daily_set else []
+        pending_more = (
+            [c for c in more_activity_cards if not c.complete] if cfg.enable_more_activities else []
+        )
+        pc_target_preview = self._compute_pc_target(cfg, daily, daily.pc_max_points)
+        pc_already_full = (
+            (not cfg.enable_pc_search)
+            or (dapi_refreshed and daily.pc_points >= pc_target_preview)
+        )
+        daily_set_already_full = (
+            (not cfg.enable_daily_set)
+            or (dapi_refreshed and bool(daily_set_cards) and not pending_daily)
+        )
+        more_act_already_full = (
+            (not cfg.enable_more_activities)
+            or (dapi_refreshed and not pending_more)
+        )
+
+        if pc_already_full and daily_set_already_full and more_act_already_full:
+            if cfg.enable_daily_set:
+                self.logger.info(
+                    "每日任务卡片今日已全部完成 (%d/%d 项，%d/%d 分)。",
+                    daily.daily_set_done,
+                    daily.daily_set_total,
+                    daily.daily_set_points,
+                    daily.daily_set_max_points,
+                )
+            if cfg.enable_more_activities and daily.more_act_total > 0:
+                self.logger.info(
+                    "更多活动卡片已全部完成 (%d/%d 项，%d/%d 分)。",
+                    daily.more_act_done,
+                    daily.more_act_total,
+                    daily.more_act_points,
+                    daily.more_act_max_points,
+                )
+            if cfg.enable_pc_search:
+                self.logger.info(
+                    "今日 PC 搜索积分已达目标 (%d/%d 分)，无需启动浏览器。",
+                    daily.pc_points,
+                    pc_target_preview,
+                )
+            return
+
+        self._browser = EdgeBrowserSession(cfg, self.logger)
+        while True:
+            self._check_control()
+            try:
+                self._emit_snapshot(status="RUNNING", status_detail="正在启动专属 Edge 并检查登录态...")
+                self._browser.start()
+                self._browser.ensure_bing_logged_in()
+                break
+            except (LoginRequiredError, HumanVerificationRequiredError) as err:
+                self._wait_for_user_intervention(err)
+
+        if (cfg.enable_daily_set and not daily_set_already_full) or (
+            cfg.enable_more_activities and not more_act_already_full
+        ):
+            self._run_flyout_cards_step(cfg, daily, pending_daily, pending_more)
+
+        if cfg.enable_pc_search:
+            self._run_pc_phase(cfg, daily)
+
+    def _run_flyout_cards_step(
+        self,
+        cfg: AppConfig,
+        daily: DailyState,
+        pending_daily: list,
+        pending_more: list,
+    ) -> None:
+        assert self._browser is not None
+        if not pending_daily and not pending_more:
+            self.logger.info("当前没有待完成的每日任务或更多活动卡片，跳过卡片环节。")
+            return
+        while True:
+            self._check_control()
+            try:
+                self._emit_snapshot(
+                    status="RUNNING",
+                    status_detail=f"正在执行卡片任务 (每日任务 {len(pending_daily)} 项 · 更多活动 {len(pending_more)} 项)...",
+                )
+                self._browser.complete_daily_set_cards(
+                    pending_daily,
+                    check_cancel=self._check_control,
+                    more_activity_cards=pending_more,
+                )
+                break
+            except (LoginRequiredError, HumanVerificationRequiredError) as err:
+                self._wait_for_user_intervention(err)
+
+        # Re-read updated Daily Set & More Activities progress from DAPI if OAuth connected
+        if self.token_store.exists():
+            try:
+                self._interruptible_sleep(2.0)
+                client = MobileRewardsClient(
+                    self.token_store, self.logger, bypass_proxy=cfg.bypass_proxy
+                )
+                prog = client.get_progress()
+                if prog.daily_set_total_count > 0:
+                    daily.daily_set_done = prog.daily_set_done_count
+                    daily.daily_set_total = prog.daily_set_total_count
+                    daily.daily_set_points = prog.daily_set_points
+                    daily.daily_set_max_points = prog.daily_set_max_points
+                daily.more_act_done = prog.more_activities_done_count
+                daily.more_act_total = prog.more_activities_total_count
+                daily.more_act_points = prog.more_activities_points
+                daily.more_act_max_points = prog.more_activities_max_points
+                self.state_store.save_daily_state(daily)
+                self._emit_snapshot(
+                    total_balance=prog.balance,
+                    daily_set_done=daily.daily_set_done,
+                    daily_set_total=daily.daily_set_total,
+                    daily_set_points=daily.daily_set_points,
+                    daily_set_max_points=daily.daily_set_max_points,
+                    more_act_done=daily.more_act_done,
+                    more_act_total=daily.more_act_total,
+                    more_act_points=daily.more_act_points,
+                    more_act_max_points=daily.more_act_max_points,
+                )
+                more_msg = (
+                    f" | 更多活动 {daily.more_act_done}/{daily.more_act_total} 项 ({daily.more_act_points}/{daily.more_act_max_points} 分)"
+                    if daily.more_act_total > 0
+                    else ""
+                )
+                self.logger.info(
+                    "卡片任务完成进度：每日任务 %d/%d 项 (%d/%d 分)%s",
+                    daily.daily_set_done,
+                    daily.daily_set_total,
+                    daily.daily_set_points,
+                    daily.daily_set_max_points,
+                    more_msg,
+                )
+            except Exception as exc:
+                self.logger.warning("刷新卡片任务状态失败: %s", exc)
+
+    def _run_pc_phase(self, cfg: AppConfig, daily: DailyState) -> None:
+        if self._browser is None:
+            self._browser = EdgeBrowserSession(cfg, self.logger)
+            while True:
+                self._check_control()
+                try:
+                    self._emit_snapshot(status="RUNNING", status_detail="正在启动专属 Edge 并检查登录态...")
+                    self._browser.start()
+                    self._browser.ensure_bing_logged_in()
+                    break
+                except (LoginRequiredError, HumanVerificationRequiredError) as err:
+                    self._wait_for_user_intervention(err)
+
+        query_provider = QueryProvider(
+            self.state_store,
+            self.logger,
+            bypass_proxy=cfg.bypass_proxy,
+        )
+
+        # Read initial real-time PC progress
+        progress = self._safe_fetch_pc_progress(cfg)
+        daily.pc_max_points = progress.max_points
+        if progress.verified_from_api:
+            daily.pc_points = progress.current_points
+        target_points = self._compute_pc_target(cfg, daily, progress.max_points)
+        self.state_store.save_daily_state(daily)
+        self._emit_snapshot(
+            pc_points=daily.pc_points,
+            pc_max_points=daily.pc_max_points,
+            pc_target_points=target_points,
+            pc_searches_done=daily.pc_searches_done,
+        )
+
+        self.logger.info(
+            "PC 搜索初始状态：%d/%d 分（今日目标 %d 分，随机留白=%d 次，API实时读取=%s）",
+            daily.pc_points,
+            daily.pc_max_points,
+            target_points,
+            max(0, daily.slack_searches),
+            progress.verified_from_api,
+        )
+        if daily.pc_points >= target_points:
+            self.logger.info("今日 PC 搜索积分已达目标 (%d/%d)，无需继续搜索。", daily.pc_points, target_points)
+            return
+
+        # Pre-warm trending query pool once
+        query_provider.refresh_hot_queries()
+
+        stagnant_count = 0
+        consecutive_cooldowns = 0
+        batch_counter = 0
+        last_known_balance = progress.available_points
+
+        while daily.pc_points < target_points:
+            self._check_control()
+
+            # Honor persisted cooldown_until across same-day restarts
+            now_ts = time.time()
+            if daily.cooldown_until > now_ts:
+                rem = daily.cooldown_until - now_ts
+                self.logger.info("检测到未结束的冷却休眠，继续等待 %.0f 秒...", rem)
+                self._interruptible_sleep(
+                    rem,
+                    status="COOLDOWN",
+                    detail_prefix="冷却休眠中",
+                    show_cooldown_timer=True,
+                )
+                daily.cooldown_until = 0.0
+                self.state_store.save_daily_state(daily)
+
+            query = query_provider.next_query(cfg.custom_keywords)
+            before_points = daily.pc_points
+            self._emit_snapshot(
+                status="RUNNING",
+                status_detail=f"正在搜索：{query} ({daily.pc_points}/{target_points}分)",
+            )
+            self.logger.info("执行 PC 搜索 #%d：%s", daily.pc_searches_done + 1, query)
+
+            # Execute humanized search with login/CAPTCHA pause guard
+            while True:
+                self._check_control()
+                try:
+                    self._browser.perform_human_search(
+                        query=query,
+                        click_result_probability=cfg.click_result_probability,
+                        check_cancel=self._check_control,
+                    )
+                    break
+                except (LoginRequiredError, HumanVerificationRequiredError) as err:
+                    self._wait_for_user_intervention(err)
+
+            self.state_store.record_query(query)
+            daily.pc_searches_done += 1
+            batch_counter += 1
+
+            # Brief settle wait, then prefer zero-request SERP DOM balance check to avoid frequent mobile API polling
+            self._interruptible_sleep(random.uniform(2.0, 3.5))
+            dom_balance = self._browser.read_serp_balance() if hasattr(self._browser, "read_serp_balance") else None
+            used_dom_fast_path = False
+
+            if dom_balance is not None and last_known_balance > 0 and dom_balance > last_known_balance:
+                delta = min(cfg.pc_points_per_search, dom_balance - last_known_balance)
+                last_known_balance = dom_balance
+                daily.pc_points = min(daily.pc_max_points, daily.pc_points + delta)
+                stagnant_count = 0
+                consecutive_cooldowns = 0
+                used_dom_fast_path = True
+                self.logger.info(
+                    "本次搜索有效 (+%d 分，页面余额 %d)，PC 进度：%d/%d 分",
+                    delta,
+                    dom_balance,
+                    daily.pc_points,
+                    target_points,
+                )
+                # Confirm exact server PC cap once when we appear to have reached target
+                if daily.pc_points >= target_points:
+                    progress = self._safe_fetch_pc_progress(cfg)
+                    if progress.verified_from_api:
+                        daily.pc_points = progress.current_points
+                        daily.pc_max_points = progress.max_points
+                        if progress.available_points > 0:
+                            last_known_balance = progress.available_points
+            else:
+                progress = self._safe_fetch_pc_progress(cfg)
+                daily.pc_max_points = progress.max_points
+                if progress.available_points > 0:
+                    last_known_balance = progress.available_points
+
+                if progress.verified_from_api:
+                    daily.pc_points = progress.current_points
+                    delta = daily.pc_points - before_points
+                    if delta > 0:
+                        stagnant_count = 0
+                        consecutive_cooldowns = 0
+                        self.logger.info(
+                            "本次搜索有效 (+%d 分)，PC 进度：%d/%d 分",
+                            delta,
+                            daily.pc_points,
+                            target_points,
+                        )
+                    else:
+                        stagnant_count += 1
+                        self.logger.info(
+                            "本次搜索未见积分增加 (连续 %d/%d 次)，PC 进度：%d/%d 分",
+                            stagnant_count,
+                            cfg.stagnant_threshold,
+                            daily.pc_points,
+                            target_points,
+                        )
+                else:
+                    # Fallback estimation if Rewards API temporarily unreachable
+                    daily.pc_points = min(
+                        target_points, daily.pc_points + cfg.pc_points_per_search
+                    )
+                    self.logger.warning(
+                        "暂时无法读取实时积分接口，按估算推进：%d/%d 分",
+                        daily.pc_points,
+                        target_points,
+                    )
+
+            self.state_store.save_daily_state(daily)
+            self._emit_snapshot(
+                total_balance=last_known_balance if last_known_balance > 0 else self._snapshot.total_balance,
+                pc_points=daily.pc_points,
+                pc_max_points=daily.pc_max_points,
+                pc_target_points=target_points,
+                pc_searches_done=daily.pc_searches_done,
+            )
+
+            if daily.pc_points >= target_points:
+                break
+
+            # Cooldown decision (adaptive 5-8 min vs fixed_batch 5-8 min)
+            need_cooldown = False
+            cooldown_reason = ""
+            if (
+                cfg.cooldown_mode == "adaptive"
+                and not used_dom_fast_path
+                and progress.verified_from_api
+                and stagnant_count >= cfg.stagnant_threshold
+            ):
+                need_cooldown = True
+                cooldown_reason = f"连续 {stagnant_count} 次未加分，触发自适应冷却"
+            elif cfg.cooldown_mode == "fixed_batch" and batch_counter >= cfg.fixed_batch_size:
+                need_cooldown = True
+                cooldown_reason = f"完成固定批次 {batch_counter} 次搜索，进入休眠"
+
+            if need_cooldown:
+                if cfg.cooldown_mode == "adaptive":
+                    consecutive_cooldowns += 1
+                    if consecutive_cooldowns > cfg.max_cooldown_cycles:
+                        self._wait_for_user_intervention(
+                            HumanVerificationRequiredError(
+                                f"连续 {cfg.max_cooldown_cycles} 轮冷却休眠后积分仍无增长，可能触发账号临时风控，已暂停保护账号。"
+                            )
+                        )
+                        consecutive_cooldowns = 0
+                        stagnant_count = 0
+                        continue
+
+                sleep_seconds = random.randint(
+                    cfg.cooldown_min_minutes * 60, cfg.cooldown_max_minutes * 60
+                )
+                daily.cooldown_until = time.time() + sleep_seconds
+                self.state_store.save_daily_state(daily)
+                self.logger.info(
+                    "%s：自动休眠 %.1f 分钟（配置区间 %d–%d 分钟）...",
+                    cooldown_reason,
+                    sleep_seconds / 60.0,
+                    cfg.cooldown_min_minutes,
+                    cfg.cooldown_max_minutes,
+                )
+                self._interruptible_sleep(
+                    sleep_seconds,
+                    status="COOLDOWN",
+                    detail_prefix="冷却休眠中",
+                    show_cooldown_timer=True,
+                )
+                daily.cooldown_until = 0.0
+                self.state_store.save_daily_state(daily)
+                stagnant_count = 0
+                batch_counter = 0
+            else:
+                delay = random.uniform(cfg.search_delay_min_sec, cfg.search_delay_max_sec)
+                self._emit_snapshot(
+                    status="RUNNING",
+                    status_detail=f"等待 {delay:.0f} 秒后进行下一次搜索...",
+                )
+                self._interruptible_sleep(delay)
+
+    def _safe_fetch_pc_progress(self, cfg: AppConfig):
+        # Prefer DAPI /dapi/me when OAuth token is available (fast, exact CN PC progress)
+        if self.token_store.exists():
+            try:
+                client = MobileRewardsClient(
+                    self.token_store, self.logger, bypass_proxy=cfg.bypass_proxy
+                )
+                prog = client.get_progress()
+                if prog.pc_points is not None:
+                    return PcPointsProgress(
+                        current_points=prog.pc_points,
+                        max_points=prog.pc_max_points or cfg.pc_fallback_max_points,
+                        available_points=prog.balance,
+                        verified_from_api=True,
+                    )
+            except Exception as exc:
+                self.logger.debug("通过 DAPI 读取 PC 积分失败，回退至浏览器接口: %s", exc)
+
+        assert self._browser is not None
+        while True:
+            self._check_control()
+            try:
+                return self._browser.fetch_pc_points_progress()
+            except (LoginRequiredError, HumanVerificationRequiredError) as err:
+                self._wait_for_user_intervention(err)

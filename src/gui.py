@@ -1,0 +1,1075 @@
+"""Lightweight Tkinter GUI + native Windows ctypes System Tray for Bing Rewards Assistant."""
+
+from __future__ import annotations
+
+import csv
+from datetime import datetime
+import logging
+import os
+from pathlib import Path
+import queue
+import time
+import tkinter as tk
+from tkinter import filedialog, messagebox, scrolledtext, ttk
+from typing import Callable
+
+from .autostart import is_autostart_enabled, set_autostart
+from .config import AppConfig, save_config
+from .logging_setup import export_log_lines, list_log_files, read_and_filter_log
+from .orchestrator import RewardsOrchestrator, TaskSnapshot
+from .paths import LOG_DIR, LOG_FILE_PATH
+from .scheduler import DailyScheduler
+from .win_tray import WindowsTrayIcon
+
+MAX_LOG_LINES_IN_UI = 600
+
+
+class BingRewardsApp:
+    """Main desktop GUI with system tray, live dashboard, and settings panel."""
+
+    def __init__(
+        self,
+        config: AppConfig,
+        orchestrator_factory: Callable[
+            [
+                Callable[[], AppConfig],
+                Callable[[TaskSnapshot], None],
+                Callable[[str, str], None],
+            ],
+            RewardsOrchestrator,
+        ],
+        scheduler_factory: Callable[
+            [
+                Callable[[], AppConfig],
+                Callable[[], bool],
+                Callable[[], None],
+                Callable[[str], None],
+            ],
+            DailyScheduler,
+        ],
+        logger: logging.Logger,
+        start_minimized: bool = False,
+    ) -> None:
+        self.config = config
+        self.logger = logger
+        self._start_minimized = start_minimized
+        self._log_queue: queue.Queue[tuple[str, str]] = queue.Queue()
+        self._tray_icon: WindowsTrayIcon | None = None
+        self._tray_notified_hide = False
+        self._exiting = False
+        self._last_auto_refresh_ts: float = 0.0
+
+        # Sync autostart flag with actual registry state
+        self.config.autostart_enabled = is_autostart_enabled()
+
+        self.root = tk.Tk()
+        self.root.title("Bing Rewards 自动化助手 v1.0")
+        self.root.geometry("820x620")
+        self.root.minsize(760, 560)
+        self.root.attributes("-topmost", self.config.topmost)
+        self.root.protocol("WM_DELETE_WINDOW", self._on_window_close)
+
+        self._style = ttk.Style()
+        for theme in ("vista", "xpnative", "clam"):
+            if theme in self._style.theme_names():
+                self._style.theme_use(theme)
+                break
+
+        self.orchestrator = orchestrator_factory(
+            self.get_config,
+            self._on_snapshot_from_thread,
+            self._on_notify_from_thread,
+        )
+        self.scheduler = scheduler_factory(
+            self.get_config,
+            self.orchestrator.is_running,
+            self._trigger_scheduled_run,
+            self._on_schedule_text_from_thread,
+        )
+
+        self._build_ui()
+        self._load_config_into_widgets()
+        self._apply_snapshot(self.orchestrator.get_snapshot())
+        self._refresh_log_center_files()
+        self._refresh_daily_records_table()
+
+        self._start_tray()
+        self.scheduler.start()
+        self.root.after(150, self._drain_log_queue)
+
+        if self._start_minimized:
+            self.root.withdraw()
+        else:
+            # Ensure window is shown even if parent launcher passed SW_HIDE
+            self.root.deiconify()
+            self.root.lift()
+            # Automatically refresh points info right after window opens
+            self.root.after(400, self._auto_refresh_points)
+
+    def _auto_refresh_points(self, force: bool = False) -> None:
+        """Auto-refresh points on app launch or restore from system tray (10s debounce)."""
+        if self._exiting or self.orchestrator.is_running():
+            return
+        now = time.monotonic()
+        if not force and (now - self._last_auto_refresh_ts) < 10.0:
+            return
+        self._last_auto_refresh_ts = now
+        self.orchestrator.refresh_mobile_status_async(quiet_if_no_token=not force)
+
+    def get_config(self) -> AppConfig:
+        return self.config
+
+    def push_log_from_thread(self, level: str, formatted_line: str) -> None:
+        self._log_queue.put((level, formatted_line))
+
+    def _on_snapshot_from_thread(self, snapshot: TaskSnapshot) -> None:
+        if not self._exiting:
+            self.root.after(0, lambda s=snapshot: self._apply_snapshot(s))
+
+    def _on_schedule_text_from_thread(self, text: str) -> None:
+        if not self._exiting:
+            self.root.after(0, lambda t=text: self.schedule_status_var.set(t))
+
+    def _on_notify_from_thread(self, title: str, message: str) -> None:
+        if self._tray_icon is not None:
+            try:
+                self._tray_icon.notify(message[:240], title[:64])
+            except Exception:
+                pass
+
+    def _trigger_scheduled_run(self) -> None:
+        if not self._exiting:
+            self.root.after(0, self.orchestrator.start)
+
+    # ---------- UI Construction ----------
+
+    def _build_ui(self) -> None:
+        default_font = ("Microsoft YaHei UI", 9)
+        self.root.option_add("*Font", default_font)
+
+        self.notebook = ttk.Notebook(self.root)
+        self.notebook.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
+
+        self.dashboard_tab = ttk.Frame(self.notebook, padding=10)
+        self.log_center_tab = ttk.Frame(self.notebook, padding=10)
+        self.settings_tab = ttk.Frame(self.notebook, padding=10)
+        self.notebook.add(self.dashboard_tab, text=" 主控台 ")
+        self.notebook.add(self.log_center_tab, text=" 日志中心 ")
+        self.notebook.add(self.settings_tab, text=" 参数设置 ")
+        self.notebook.bind("<<NotebookTabChanged>>", self._on_main_tab_changed)
+
+        self._build_dashboard_tab()
+        self._build_log_center_tab()
+        self._build_settings_tab()
+
+    def _build_dashboard_tab(self) -> None:
+        # Top status bar
+        top_frame = ttk.LabelFrame(self.dashboard_tab, text="运行状态与定时", padding=10)
+        top_frame.pack(fill=tk.X, pady=(0, 8))
+
+        status_row = ttk.Frame(top_frame)
+        status_row.pack(fill=tk.X)
+
+        self.status_badge_var = tk.StringVar(value="状态：就绪")
+        self.status_badge_label = ttk.Label(
+            status_row,
+            textvariable=self.status_badge_var,
+            font=("Microsoft YaHei UI", 10, "bold"),
+            foreground="#0078D4",
+        )
+        self.status_badge_label.pack(side=tk.LEFT)
+
+        self.balance_var = tk.StringVar(value="")
+        ttk.Label(
+            status_row,
+            textvariable=self.balance_var,
+            font=("Microsoft YaHei UI", 9, "bold"),
+            foreground="#0B6A0B",
+        ).pack(side=tk.LEFT, padx=(16, 0))
+
+        self.schedule_status_var = tk.StringVar(value="定时初始化中...")
+        ttk.Label(
+            status_row,
+            textvariable=self.schedule_status_var,
+            foreground="#555555",
+        ).pack(side=tk.RIGHT)
+
+        self.detail_var = tk.StringVar(value="等待启动")
+        ttk.Label(top_frame, textvariable=self.detail_var, foreground="#333333").pack(
+            anchor=tk.W, pady=(4, 0)
+        )
+
+        # Progress cards (2x2 grid: PC Search | Daily Set Cards | Mobile Check-in | Mobile Read)
+        cards_frame = ttk.Frame(self.dashboard_tab)
+        cards_frame.pack(fill=tk.X, pady=(0, 8))
+        cards_frame.columnconfigure(0, weight=1)
+        cards_frame.columnconfigure(1, weight=1)
+
+        # Card 1: PC Search
+        pc_card = ttk.LabelFrame(cards_frame, text="PC 搜索进度", padding=8)
+        pc_card.grid(row=0, column=0, sticky="nsew", padx=(0, 4), pady=(0, 6))
+        self.pc_prog_text = tk.StringVar(value="0 / 60 分 (已搜 0 次)")
+        ttk.Label(pc_card, textvariable=self.pc_prog_text).pack(anchor=tk.W)
+        self.pc_progressbar = ttk.Progressbar(pc_card, maximum=60, value=0)
+        self.pc_progressbar.pack(fill=tk.X, pady=(6, 0))
+
+        # Card 2: Daily Set & More Activities Cards
+        daily_set_card = ttk.LabelFrame(cards_frame, text="每日任务与更多活动", padding=8)
+        daily_set_card.grid(row=0, column=1, sticky="nsew", padx=(4, 0), pady=(0, 6))
+        self.daily_set_text = tk.StringVar(value="每日集 0/3 (0/30分) · 更多活动 0/0")
+        ttk.Label(daily_set_card, textvariable=self.daily_set_text).pack(anchor=tk.W)
+        self.daily_set_progressbar = ttk.Progressbar(daily_set_card, maximum=30, value=0)
+        self.daily_set_progressbar.pack(fill=tk.X, pady=(6, 0))
+
+        # Card 3: Mobile Check-in
+        checkin_card = ttk.LabelFrame(cards_frame, text="移动端每日签到", padding=8)
+        checkin_card.grid(row=1, column=0, sticky="nsew", padx=(0, 4))
+        self.checkin_text = tk.StringVar(value="状态：未完成")
+        self.checkin_label = ttk.Label(checkin_card, textvariable=self.checkin_text)
+        self.checkin_label.pack(anchor=tk.W)
+        self.oauth_state_text = tk.StringVar(value="OAuth：未授权")
+        ttk.Label(checkin_card, textvariable=self.oauth_state_text, foreground="#666666").pack(
+            anchor=tk.W, pady=(6, 0)
+        )
+
+        # Card 4: Mobile 10 Reads
+        read_card = ttk.LabelFrame(cards_frame, text="移动端阅读 (10次)", padding=8)
+        read_card.grid(row=1, column=1, sticky="nsew", padx=(4, 0))
+        self.read_prog_text = tk.StringVar(value="0 / 10 次 (0 / 30 分)")
+        ttk.Label(read_card, textvariable=self.read_prog_text).pack(anchor=tk.W)
+        self.read_progressbar = ttk.Progressbar(read_card, maximum=30, value=0)
+        self.read_progressbar.pack(fill=tk.X, pady=(6, 0))
+
+        # Intervention warning banner (hidden unless needed)
+        self.intervention_frame = ttk.LabelFrame(self.dashboard_tab, text="⚠ 需要人工处理", padding=8)
+        self.intervention_msg_var = tk.StringVar(value="")
+        ttk.Label(
+            self.intervention_frame,
+            textvariable=self.intervention_msg_var,
+            foreground="#B00020",
+            wraplength=740,
+        ).pack(anchor=tk.W)
+        inter_btns = ttk.Frame(self.intervention_frame)
+        inter_btns.pack(fill=tk.X, pady=(6, 0))
+        ttk.Button(
+            inter_btns,
+            text="已处理，继续执行",
+            command=lambda: self.orchestrator.resume_after_intervention(skip_mobile=False),
+        ).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(
+            inter_btns,
+            text="跳过本次移动端，仅跑 PC",
+            command=lambda: self.orchestrator.resume_after_intervention(skip_mobile=True),
+        ).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(
+            inter_btns,
+            text="立即授权移动端 OAuth",
+            command=self._on_oauth_clicked,
+        ).pack(side=tk.LEFT)
+
+        # Action button bar
+        btn_frame = ttk.Frame(self.dashboard_tab)
+        btn_frame.pack(fill=tk.X, pady=(0, 8))
+
+        self.start_btn = ttk.Button(btn_frame, text="开始执行", command=self._on_start_clicked, width=11)
+        self.start_btn.pack(side=tk.LEFT, padx=(0, 6))
+
+        self.pause_btn = ttk.Button(
+            btn_frame, text="暂停", command=self._on_pause_clicked, width=9, state=tk.DISABLED
+        )
+        self.pause_btn.pack(side=tk.LEFT, padx=(0, 6))
+
+        self.stop_btn = ttk.Button(
+            btn_frame, text="停止", command=self._on_stop_clicked, width=9, state=tk.DISABLED
+        )
+        self.stop_btn.pack(side=tk.LEFT, padx=(0, 14))
+
+        ttk.Button(btn_frame, text="登录专属 Edge", command=self._on_manual_login_clicked).pack(
+            side=tk.LEFT, padx=(0, 6)
+        )
+        ttk.Button(btn_frame, text="授权移动端 OAuth", command=self._on_oauth_clicked).pack(
+            side=tk.LEFT, padx=(0, 6)
+        )
+        ttk.Button(btn_frame, text="刷新全部积分", command=lambda: self._auto_refresh_points(force=True)).pack(
+            side=tk.LEFT, padx=(0, 6)
+        )
+        ttk.Button(btn_frame, text="最小化到托盘", command=self._hide_to_tray).pack(side=tk.RIGHT)
+
+        # Live logs
+        log_frame = ttk.LabelFrame(self.dashboard_tab, text="实时运行日志（自动轮转保存至 logs/bing_rewards.log）", padding=6)
+        log_frame.pack(fill=tk.BOTH, expand=True)
+
+        self.log_text = scrolledtext.ScrolledText(
+            log_frame,
+            wrap=tk.WORD,
+            state=tk.DISABLED,
+            font=("Consolas", 9),
+            height=14,
+        )
+        self.log_text.pack(fill=tk.BOTH, expand=True)
+        self.log_text.tag_configure("WARNING", foreground="#B26A00")
+        self.log_text.tag_configure("ERROR", foreground="#C62828")
+
+    def _build_log_center_tab(self) -> None:
+        self._log_center_lines: list[tuple[str, str]] = []
+        sub_nb = ttk.Notebook(self.log_center_tab)
+        sub_nb.pack(fill=tk.BOTH, expand=True)
+
+        run_log_tab = ttk.Frame(sub_nb, padding=8)
+        daily_rec_tab = ttk.Frame(sub_nb, padding=8)
+        sub_nb.add(run_log_tab, text=" 运行日志 ")
+        sub_nb.add(daily_rec_tab, text=" 每日记录 (近30天) ")
+
+        # --- Sub-tab 1: Run Logs ---
+        bar1 = ttk.Frame(run_log_tab)
+        bar1.pack(fill=tk.X, pady=(0, 6))
+
+        ttk.Label(bar1, text="日志文件:").pack(side=tk.LEFT)
+        self.var_log_file = tk.StringVar(value=LOG_FILE_PATH.name)
+        self.log_file_combo = ttk.Combobox(
+            bar1, textvariable=self.var_log_file, state="readonly", width=22
+        )
+        self.log_file_combo.pack(side=tk.LEFT, padx=(4, 10))
+        self.log_file_combo.bind("<<ComboboxSelected>>", lambda _e: self._reload_log_center_view())
+
+        ttk.Label(bar1, text="级别:").pack(side=tk.LEFT)
+        self.var_log_level = tk.StringVar(value="ALL")
+        level_combo = ttk.Combobox(
+            bar1,
+            textvariable=self.var_log_level,
+            values=["ALL", "INFO", "WARNING", "ERROR"],
+            state="readonly",
+            width=10,
+        )
+        level_combo.pack(side=tk.LEFT, padx=(4, 10))
+        level_combo.bind("<<ComboboxSelected>>", lambda _e: self._reload_log_center_view())
+
+        ttk.Label(bar1, text="关键词:").pack(side=tk.LEFT)
+        self.var_log_keyword = tk.StringVar(value="")
+        kw_entry = ttk.Entry(bar1, textvariable=self.var_log_keyword, width=20)
+        kw_entry.pack(side=tk.LEFT, padx=(4, 6), fill=tk.X, expand=True)
+        kw_entry.bind("<Return>", lambda _e: self._reload_log_center_view())
+        ttk.Button(bar1, text="筛选", command=self._reload_log_center_view, width=7).pack(
+            side=tk.LEFT, padx=(0, 4)
+        )
+        ttk.Button(bar1, text="刷新", command=self._refresh_log_center_files, width=7).pack(side=tk.LEFT)
+
+        bar2 = ttk.Frame(run_log_tab)
+        bar2.pack(fill=tk.X, pady=(0, 6))
+
+        ttk.Button(bar2, text="打开日志目录", command=self._open_log_dir).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(bar2, text="导出当前日志", command=self._export_current_log).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(bar2, text="复制筛选结果", command=self._copy_filtered_logs).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(bar2, text="清空显示", command=self._clear_log_center_display).pack(side=tk.LEFT, padx=(0, 12))
+
+        self.var_log_autoscroll = tk.BooleanVar(value=True)
+        ttk.Checkbutton(bar2, text="自动滚动到底部", variable=self.var_log_autoscroll).pack(side=tk.LEFT)
+
+        self.log_center_count_var = tk.StringVar(value="共 0 行")
+        ttk.Label(bar2, textvariable=self.log_center_count_var, foreground="#666666").pack(side=tk.RIGHT)
+
+        self.log_center_text = scrolledtext.ScrolledText(
+            run_log_tab,
+            wrap=tk.WORD,
+            state=tk.DISABLED,
+            font=("Consolas", 9),
+        )
+        self.log_center_text.pack(fill=tk.BOTH, expand=True)
+        self.log_center_text.tag_configure("WARNING", foreground="#B26A00")
+        self.log_center_text.tag_configure("ERROR", foreground="#C62828")
+        self.log_center_text.tag_configure("CRITICAL", foreground="#C62828")
+        self.log_center_text.tag_configure("MATCH", background="#FFF3B0")
+
+        # --- Sub-tab 2: Daily Records (Last 30 Days) ---
+        rec_bar = ttk.Frame(daily_rec_tab)
+        rec_bar.pack(fill=tk.X, pady=(0, 6))
+
+        ttk.Button(rec_bar, text="刷新记录", command=self._refresh_daily_records_table).pack(
+            side=tk.LEFT, padx=(0, 6)
+        )
+        ttk.Button(rec_bar, text="导出 CSV 报表", command=self._export_daily_records_csv).pack(
+            side=tk.LEFT, padx=(0, 12)
+        )
+        self.daily_summary_var = tk.StringVar(value="近 30 天记录统计加载中...")
+        ttk.Label(rec_bar, textvariable=self.daily_summary_var, foreground="#444444").pack(side=tk.LEFT)
+
+        table_frame = ttk.Frame(daily_rec_tab)
+        table_frame.pack(fill=tk.BOTH, expand=True)
+
+        cols = ("day", "status", "pc", "searches", "daily_set", "checkin", "read", "updated")
+        self.daily_tree = ttk.Treeview(table_frame, columns=cols, show="headings", height=16)
+        headings = [
+            ("day", "日期", 95),
+            ("status", "完成状态", 78),
+            ("pc", "PC 搜索", 88),
+            ("searches", "搜索次数", 68),
+            ("daily_set", "每日任务", 95),
+            ("checkin", "移动端签到", 80),
+            ("read", "移动端阅读", 110),
+            ("updated", "最后更新", 135),
+        ]
+        for col_id, col_label, col_width in headings:
+            self.daily_tree.heading(col_id, text=col_label)
+            self.daily_tree.column(col_id, width=col_width, anchor=tk.CENTER)
+
+        tree_scroll = ttk.Scrollbar(table_frame, orient="vertical", command=self.daily_tree.yview)
+        self.daily_tree.configure(yscrollcommand=tree_scroll.set)
+        self.daily_tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        tree_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        self.daily_tree.tag_configure("done", foreground="#107C10")
+
+    def _on_main_tab_changed(self, _event=None) -> None:
+        selected = self.notebook.select()
+        if selected == str(self.log_center_tab):
+            self._refresh_log_center_files()
+            self._refresh_daily_records_table()
+
+    def _refresh_log_center_files(self) -> None:
+        files = list_log_files(LOG_DIR)
+        names = [p.name for p in files] or [LOG_FILE_PATH.name]
+        self.log_file_combo.config(values=names)
+        if self.var_log_file.get() not in names:
+            self.var_log_file.set(names[0])
+        self._reload_log_center_view()
+
+    def _reload_log_center_view(self) -> None:
+        filename = self.var_log_file.get() or LOG_FILE_PATH.name
+        path = LOG_DIR / filename
+        level = self.var_log_level.get() or "ALL"
+        keyword = self.var_log_keyword.get().strip()
+        lines = read_and_filter_log(path, level=level, keyword=keyword, max_lines=1500)
+        self._log_center_lines = lines
+
+        self.log_center_text.config(state=tk.NORMAL)
+        self.log_center_text.delete("1.0", tk.END)
+        for rec_level, line in lines:
+            tag = rec_level if rec_level in ("WARNING", "ERROR", "CRITICAL") else ""
+            if tag:
+                self.log_center_text.insert(tk.END, line + "\n", tag)
+            else:
+                self.log_center_text.insert(tk.END, line + "\n")
+
+        if keyword:
+            self._highlight_keyword_in_log_center(keyword)
+
+        if self.var_log_autoscroll.get():
+            self.log_center_text.see(tk.END)
+        self.log_center_text.config(state=tk.DISABLED)
+        self.log_center_count_var.set(f"共 {len(lines)} 行 ({filename})")
+
+    def _highlight_keyword_in_log_center(self, keyword: str) -> None:
+        self.log_center_text.tag_remove("MATCH", "1.0", tk.END)
+        if not keyword:
+            return
+        start = "1.0"
+        while True:
+            pos = self.log_center_text.search(keyword, start, stopindex=tk.END, nocase=True)
+            if not pos:
+                break
+            end = f"{pos}+{len(keyword)}c"
+            self.log_center_text.tag_add("MATCH", pos, end)
+            start = end
+
+    def _open_log_dir(self) -> None:
+        try:
+            LOG_DIR.mkdir(parents=True, exist_ok=True)
+            os.startfile(str(LOG_DIR))
+        except Exception as exc:
+            messagebox.showerror("打开失败", f"无法打开日志目录：{exc}")
+
+    def _export_current_log(self) -> None:
+        default_name = f"bing_rewards_export_{datetime.now().strftime('%Y%m%d_%H%M%S')}.log"
+        dest = filedialog.asksaveasfilename(
+            title="导出当前筛选日志",
+            initialfile=default_name,
+            defaultextension=".log",
+            filetypes=[("日志文件", "*.log"), ("文本文件", "*.txt"), ("所有文件", "*.*")],
+        )
+        if not dest:
+            return
+        try:
+            export_log_lines(self._log_center_lines, Path(dest))
+            messagebox.showinfo("导出成功", f"已导出 {len(self._log_center_lines)} 行日志至：\n{dest}")
+        except Exception as exc:
+            messagebox.showerror("导出失败", f"导出日志失败：{exc}")
+
+    def _copy_filtered_logs(self) -> None:
+        content = "\n".join(line for _, line in self._log_center_lines)
+        self.root.clipboard_clear()
+        self.root.clipboard_append(content)
+        self.log_center_count_var.set(f"已复制 {len(self._log_center_lines)} 行到剪贴板")
+
+    def _clear_log_center_display(self) -> None:
+        self._log_center_lines = []
+        self.log_center_text.config(state=tk.NORMAL)
+        self.log_center_text.delete("1.0", tk.END)
+        self.log_center_text.config(state=tk.DISABLED)
+        self.log_center_count_var.set("已清空界面显示（磁盘日志文件保留）")
+
+    def _refresh_daily_records_table(self) -> None:
+        records = self.orchestrator.state_store.list_daily_states(limit=30)
+        for item in self.daily_tree.get_children():
+            self.daily_tree.delete(item)
+
+        completed_days = 0
+        for rec in records:
+            if rec.completed:
+                completed_days += 1
+            upd_str = (
+                datetime.fromtimestamp(rec.updated_at).strftime("%Y-%m-%d %H:%M")
+                if rec.updated_at > 0
+                else "-"
+            )
+            more_cell = (
+                f" · 活动{rec.more_act_done}/{rec.more_act_total}({rec.more_act_points}分)"
+                if rec.more_act_total > 0
+                else ""
+            )
+            values = (
+                rec.day,
+                "已完成 ✓" if rec.completed else "进行中/未满",
+                f"{rec.pc_points}/{rec.pc_max_points} 分",
+                f"{rec.pc_searches_done} 次",
+                f"{rec.daily_set_done}/{rec.daily_set_total}({rec.daily_set_points}分){more_cell}",
+                "已完成 ✓" if rec.mobile_checkin_done else "未完成",
+                f"{rec.mobile_read_count}次 ({rec.mobile_read_points}/{rec.mobile_read_max_points}分)",
+                upd_str,
+            )
+            tag = ("done",) if rec.completed else ()
+            self.daily_tree.insert("", tk.END, values=values, tags=tag)
+
+        self.daily_summary_var.set(f"共 {len(records)} 天记录，其中已全部完成 {completed_days} 天")
+
+    def _export_daily_records_csv(self) -> None:
+        default_name = f"bing_rewards_daily_{datetime.now().strftime('%Y%m%d')}.csv"
+        dest = filedialog.asksaveasfilename(
+            title="导出每日积分记录 (CSV)",
+            initialfile=default_name,
+            defaultextension=".csv",
+            filetypes=[("CSV 表格", "*.csv"), ("所有文件", "*.*")],
+        )
+        if not dest:
+            return
+        try:
+            records = self.orchestrator.state_store.list_daily_states(limit=90)
+            with open(dest, "w", encoding="utf-8-sig", newline="") as fh:
+                writer = csv.writer(fh)
+                writer.writerow(
+                    ["日期", "状态", "PC积分", "PC上限", "搜索次数", "每日任务完成数", "每日任务积分", "更多活动完成数", "更多活动积分", "移动端签到", "阅读次数", "阅读积分", "最后更新时间"]
+                )
+                for rec in records:
+                    upd_str = (
+                        datetime.fromtimestamp(rec.updated_at).strftime("%Y-%m-%d %H:%M:%S")
+                        if rec.updated_at > 0
+                        else ""
+                    )
+                    writer.writerow(
+                        [
+                            rec.day,
+                            "已完成" if rec.completed else "未完成",
+                            rec.pc_points,
+                            rec.pc_max_points,
+                            rec.pc_searches_done,
+                            f"{rec.daily_set_done}/{rec.daily_set_total}",
+                            rec.daily_set_points,
+                            f"{rec.more_act_done}/{rec.more_act_total}",
+                            rec.more_act_points,
+                            "已完成" if rec.mobile_checkin_done else "未完成",
+                            rec.mobile_read_count,
+                            f"{rec.mobile_read_points}/{rec.mobile_read_max_points}",
+                            upd_str,
+                        ]
+                    )
+            messagebox.showinfo("导出成功", f"已导出 {len(records)} 天记录至：\n{dest}")
+        except Exception as exc:
+            messagebox.showerror("导出失败", f"导出 CSV 失败：{exc}")
+
+    def _build_settings_tab(self) -> None:
+        # Scrollable canvas so all settings fit comfortably on any screen DPI
+        canvas = tk.Canvas(self.settings_tab, highlightthickness=0)
+        scrollbar = ttk.Scrollbar(self.settings_tab, orient="vertical", command=canvas.yview)
+        inner = ttk.Frame(canvas, padding=(4, 4, 12, 8))
+
+        inner.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
+        win_id = canvas.create_window((0, 0), window=inner, anchor="nw")
+        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(win_id, width=e.width))
+        canvas.configure(yscrollcommand=scrollbar.set)
+
+        canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+
+        # Group 1: Tasks & Targets
+        g1 = ttk.LabelFrame(inner, text="任务范围与每日目标", padding=8)
+        g1.pack(fill=tk.X, pady=(0, 8))
+
+        self.var_enable_pc = tk.BooleanVar()
+        self.var_enable_daily_set = tk.BooleanVar()
+        self.var_enable_more_act = tk.BooleanVar()
+        self.var_enable_checkin = tk.BooleanVar()
+        self.var_enable_read = tk.BooleanVar()
+        row_t = ttk.Frame(g1)
+        row_t.pack(fill=tk.X, pady=(0, 6))
+        ttk.Checkbutton(row_t, text="启用 PC 搜索", variable=self.var_enable_pc).pack(side=tk.LEFT, padx=(0, 12))
+        ttk.Checkbutton(row_t, text="启用每日任务", variable=self.var_enable_daily_set).pack(side=tk.LEFT, padx=(0, 12))
+        ttk.Checkbutton(row_t, text="启用更多活动", variable=self.var_enable_more_act).pack(side=tk.LEFT, padx=(0, 12))
+        ttk.Checkbutton(row_t, text="启用移动端签到", variable=self.var_enable_checkin).pack(side=tk.LEFT, padx=(0, 12))
+        ttk.Checkbutton(row_t, text="启用移动端阅读", variable=self.var_enable_read).pack(side=tk.LEFT)
+
+        grid1 = ttk.Frame(g1)
+        grid1.pack(fill=tk.X)
+        ttk.Label(grid1, text="PC 目标上限积分 (0=自动读取官方上限):").grid(row=0, column=0, sticky=tk.W, pady=3)
+        self.var_pc_override = tk.StringVar()
+        ttk.Entry(grid1, textvariable=self.var_pc_override, width=10).grid(row=0, column=1, sticky=tk.W, padx=(6, 18))
+
+        ttk.Label(grid1, text="移动端阅读目标次数:").grid(row=0, column=2, sticky=tk.W, pady=3)
+        self.var_read_target = tk.StringVar()
+        ttk.Entry(grid1, textvariable=self.var_read_target, width=8).grid(row=0, column=3, sticky=tk.W, padx=6)
+
+        self.var_random_slack = tk.BooleanVar()
+        ttk.Checkbutton(
+            grid1,
+            text="开启防风控随机留白（偶尔少搜 1–2 次，不每天拉满）",
+            variable=self.var_random_slack,
+        ).grid(row=1, column=0, columnspan=4, sticky=tk.W, pady=(4, 0))
+
+        # Group 2: Cooldown & Humanization
+        g2 = ttk.LabelFrame(inner, text="防风控节奏与冷却休眠（默认 5–8 分钟）", padding=8)
+        g2.pack(fill=tk.X, pady=(0, 8))
+
+        grid2 = ttk.Frame(g2)
+        grid2.pack(fill=tk.X)
+        ttk.Label(grid2, text="冷却模式:").grid(row=0, column=0, sticky=tk.W, pady=3)
+        self.var_cooldown_mode = tk.StringVar()
+        ttk.Combobox(
+            grid2,
+            textvariable=self.var_cooldown_mode,
+            values=["adaptive", "fixed_batch"],
+            state="readonly",
+            width=14,
+        ).grid(row=0, column=1, sticky=tk.W, padx=(6, 16))
+        ttk.Label(grid2, text="adaptive=连续不加分触发 / fixed_batch=固定分批", foreground="#666666").grid(
+            row=0, column=2, columnspan=3, sticky=tk.W
+        )
+
+        ttk.Label(grid2, text="自动休眠时长 (分钟):").grid(row=1, column=0, sticky=tk.W, pady=3)
+        self.var_cd_min = tk.StringVar()
+        self.var_cd_max = tk.StringVar()
+        ttk.Entry(grid2, textvariable=self.var_cd_min, width=6).grid(row=1, column=1, sticky=tk.W, padx=6)
+        ttk.Label(grid2, text="至").grid(row=1, column=2, sticky=tk.W)
+        ttk.Entry(grid2, textvariable=self.var_cd_max, width=6).grid(row=1, column=3, sticky=tk.W, padx=6)
+
+        ttk.Label(grid2, text="连续不加分阈值 / 固定每批次数:").grid(row=2, column=0, sticky=tk.W, pady=3)
+        self.var_stagnant = tk.StringVar()
+        self.var_batch_size = tk.StringVar()
+        ttk.Entry(grid2, textvariable=self.var_stagnant, width=6).grid(row=2, column=1, sticky=tk.W, padx=6)
+        ttk.Label(grid2, text="/").grid(row=2, column=2, sticky=tk.W)
+        ttk.Entry(grid2, textvariable=self.var_batch_size, width=6).grid(row=2, column=3, sticky=tk.W, padx=6)
+
+        ttk.Label(grid2, text="PC 搜索间隔 (秒):").grid(row=3, column=0, sticky=tk.W, pady=3)
+        self.var_s_min = tk.StringVar()
+        self.var_s_max = tk.StringVar()
+        ttk.Entry(grid2, textvariable=self.var_s_min, width=6).grid(row=3, column=1, sticky=tk.W, padx=6)
+        ttk.Label(grid2, text="至").grid(row=3, column=2, sticky=tk.W)
+        ttk.Entry(grid2, textvariable=self.var_s_max, width=6).grid(row=3, column=3, sticky=tk.W, padx=6)
+
+        ttk.Label(grid2, text="随机点击结果概率 (0–1):").grid(row=4, column=0, sticky=tk.W, pady=3)
+        self.var_click_prob = tk.StringVar()
+        ttk.Entry(grid2, textvariable=self.var_click_prob, width=8).grid(row=4, column=1, sticky=tk.W, padx=6)
+
+        # Group 3: Schedule & Autostart
+        g3 = ttk.LabelFrame(inner, text="每日随机窗口定时与系统托盘", padding=8)
+        g3.pack(fill=tk.X, pady=(0, 8))
+
+        self.var_sched_enabled = tk.BooleanVar()
+        self.var_catchup_enabled = tk.BooleanVar()
+        self.var_autostart = tk.BooleanVar()
+        self.var_minimize_close = tk.BooleanVar()
+        self.var_topmost = tk.BooleanVar()
+
+        row_s1 = ttk.Frame(g3)
+        row_s1.pack(fill=tk.X, pady=2)
+        ttk.Checkbutton(row_s1, text="开启每日随机窗口自动运行", variable=self.var_sched_enabled).pack(side=tk.LEFT, padx=(0, 14))
+        ttk.Label(row_s1, text="窗口:").pack(side=tk.LEFT)
+        self.var_win_start = tk.StringVar()
+        self.var_win_end = tk.StringVar()
+        ttk.Entry(row_s1, textvariable=self.var_win_start, width=7).pack(side=tk.LEFT, padx=4)
+        ttk.Label(row_s1, text="–").pack(side=tk.LEFT)
+        ttk.Entry(row_s1, textvariable=self.var_win_end, width=7).pack(side=tk.LEFT, padx=4)
+
+        row_s2 = ttk.Frame(g3)
+        row_s2.pack(fill=tk.X, pady=2)
+        ttk.Checkbutton(row_s2, text="晚于窗口开机时延迟自动补跑 (分钟):", variable=self.var_catchup_enabled).pack(side=tk.LEFT)
+        self.var_catchup_delay = tk.StringVar()
+        ttk.Entry(row_s2, textvariable=self.var_catchup_delay, width=5).pack(side=tk.LEFT, padx=6)
+
+        row_s3 = ttk.Frame(g3)
+        row_s3.pack(fill=tk.X, pady=(4, 0))
+        ttk.Checkbutton(row_s3, text="开机自启（静默最小化到托盘）", variable=self.var_autostart).pack(side=tk.LEFT, padx=(0, 14))
+        ttk.Checkbutton(row_s3, text="点关闭按钮时隐藏到托盘", variable=self.var_minimize_close).pack(side=tk.LEFT, padx=(0, 14))
+        ttk.Checkbutton(row_s3, text="窗口置顶", variable=self.var_topmost).pack(side=tk.LEFT)
+
+        # Group 4: Browser, Network, Custom Keywords
+        g4 = ttk.LabelFrame(inner, text="Edge 路径、国内直连与自定义搜索词", padding=8)
+        g4.pack(fill=tk.X, pady=(0, 8))
+
+        row_b = ttk.Frame(g4)
+        row_b.pack(fill=tk.X, pady=2)
+        ttk.Label(row_b, text="Edge 路径 (留空自动检测):").pack(side=tk.LEFT)
+        self.var_edge_path = tk.StringVar()
+        ttk.Entry(row_b, textvariable=self.var_edge_path, width=48).pack(side=tk.LEFT, padx=6, fill=tk.X, expand=True)
+        ttk.Button(row_b, text="浏览...", command=self._browse_edge).pack(side=tk.LEFT)
+
+        row_wm = ttk.Frame(g4)
+        row_wm.pack(fill=tk.X, pady=(4, 2))
+        ttk.Label(row_wm, text="Edge 窗口模式:").pack(side=tk.LEFT)
+        self.var_edge_window_mode = tk.StringVar()
+        ttk.Combobox(
+            row_wm,
+            textvariable=self.var_edge_window_mode,
+            values=["minimized", "small_corner", "normal"],
+            state="readonly",
+            width=14,
+        ).pack(side=tk.LEFT, padx=(6, 10))
+        ttk.Label(
+            row_wm,
+            text="minimized=最小化后台不抢焦点 / small_corner=右下角小窗 / normal=正常大窗",
+            foreground="#666666",
+        ).pack(side=tk.LEFT)
+
+        self.var_bypass_proxy = tk.BooleanVar()
+        ttk.Checkbutton(
+            g4,
+            text="强制国内直连（启动 Edge 与请求热词/移动端接口时绕过系统代理）",
+            variable=self.var_bypass_proxy,
+        ).pack(anchor=tk.W, pady=(4, 6))
+
+        ttk.Label(g4, text="自定义优先搜索词（每行一个，留空则完全使用多源热词+本地词库）:").pack(anchor=tk.W)
+        self.custom_kw_text = tk.Text(g4, height=4, wrap=tk.WORD)
+        self.custom_kw_text.pack(fill=tk.X, pady=(4, 0))
+
+        # Save / Reset buttons
+        save_bar = ttk.Frame(inner)
+        save_bar.pack(fill=tk.X, pady=(8, 4))
+        ttk.Button(save_bar, text="保存配置", command=self._save_settings_clicked, width=14).pack(side=tk.LEFT, padx=(0, 8))
+        ttk.Button(save_bar, text="恢复默认配置", command=self._reset_settings_clicked, width=14).pack(side=tk.LEFT)
+
+    # ---------- Config Sync ----------
+
+    def _load_config_into_widgets(self) -> None:
+        c = self.config
+        self.var_enable_pc.set(c.enable_pc_search)
+        self.var_enable_daily_set.set(c.enable_daily_set)
+        self.var_enable_more_act.set(c.enable_more_activities)
+        self.var_enable_checkin.set(c.enable_mobile_checkin)
+        self.var_enable_read.set(c.enable_mobile_read)
+        self.var_pc_override.set(str(c.pc_target_points_override))
+        self.var_read_target.set(str(c.mobile_read_target_count))
+        self.var_random_slack.set(c.random_slack_enabled)
+
+        self.var_cooldown_mode.set(c.cooldown_mode)
+        self.var_cd_min.set(str(c.cooldown_min_minutes))
+        self.var_cd_max.set(str(c.cooldown_max_minutes))
+        self.var_stagnant.set(str(c.stagnant_threshold))
+        self.var_batch_size.set(str(c.fixed_batch_size))
+        self.var_s_min.set(str(c.search_delay_min_sec))
+        self.var_s_max.set(str(c.search_delay_max_sec))
+        self.var_click_prob.set(str(c.click_result_probability))
+
+        self.var_sched_enabled.set(c.schedule_enabled)
+        self.var_win_start.set(c.schedule_window_start)
+        self.var_win_end.set(c.schedule_window_end)
+        self.var_catchup_enabled.set(c.schedule_catchup_enabled)
+        self.var_catchup_delay.set(str(c.schedule_catchup_delay_min))
+        self.var_autostart.set(c.autostart_enabled)
+        self.var_minimize_close.set(c.minimize_to_tray_on_close)
+        self.var_topmost.set(c.topmost)
+
+        self.var_edge_path.set(c.edge_path)
+        self.var_edge_window_mode.set(c.edge_window_mode)
+        self.var_bypass_proxy.set(c.bypass_proxy)
+        self.custom_kw_text.delete("1.0", tk.END)
+        if c.custom_keywords:
+            self.custom_kw_text.insert("1.0", "\n".join(c.custom_keywords))
+
+    def _save_settings_clicked(self) -> None:
+        try:
+            c = self.config
+            c.enable_pc_search = self.var_enable_pc.get()
+            c.enable_daily_set = self.var_enable_daily_set.get()
+            c.enable_more_activities = self.var_enable_more_act.get()
+            c.enable_mobile_checkin = self.var_enable_checkin.get()
+            c.enable_mobile_read = self.var_enable_read.get()
+            c.pc_target_points_override = int(self.var_pc_override.get().strip() or "0")
+            c.mobile_read_target_count = int(self.var_read_target.get().strip() or "10")
+            c.random_slack_enabled = self.var_random_slack.get()
+
+            c.cooldown_mode = self.var_cooldown_mode.get().strip() or "adaptive"
+            c.cooldown_min_minutes = int(self.var_cd_min.get().strip() or "5")
+            c.cooldown_max_minutes = int(self.var_cd_max.get().strip() or "8")
+            c.stagnant_threshold = int(self.var_stagnant.get().strip() or "2")
+            c.fixed_batch_size = int(self.var_batch_size.get().strip() or "4")
+            c.search_delay_min_sec = int(self.var_s_min.get().strip() or "12")
+            c.search_delay_max_sec = int(self.var_s_max.get().strip() or "25")
+            c.click_result_probability = float(self.var_click_prob.get().strip() or "0.35")
+
+            c.schedule_enabled = self.var_sched_enabled.get()
+            c.schedule_window_start = self.var_win_start.get().strip() or "09:00"
+            c.schedule_window_end = self.var_win_end.get().strip() or "11:30"
+            c.schedule_catchup_enabled = self.var_catchup_enabled.get()
+            c.schedule_catchup_delay_min = int(self.var_catchup_delay.get().strip() or "3")
+            c.autostart_enabled = self.var_autostart.get()
+            c.minimize_to_tray_on_close = self.var_minimize_close.get()
+            c.topmost = self.var_topmost.get()
+
+            c.edge_path = self.var_edge_path.get().strip()
+            c.edge_window_mode = self.var_edge_window_mode.get().strip() or "minimized"
+            c.bypass_proxy = self.var_bypass_proxy.get()
+            raw_kw = self.custom_kw_text.get("1.0", tk.END).splitlines()
+            c.custom_keywords = [line.strip() for line in raw_kw if line.strip()]
+
+            c.validate()
+            save_config(c)
+            set_autostart(c.autostart_enabled)
+            self.root.attributes("-topmost", c.topmost)
+            self._load_config_into_widgets()
+            self.scheduler.recompute_plan()
+            self.logger.info("配置已保存并生效。")
+            messagebox.showinfo("保存成功", "配置已保存并立即生效。")
+        except Exception as exc:
+            messagebox.showerror("配置无效", f"请检查输入的数字或时间格式：{exc}")
+
+    def _reset_settings_clicked(self) -> None:
+        if not messagebox.askyesno("确认重置", "确定要恢复全部参数为默认配置吗？"):
+            return
+        self.config = AppConfig()
+        save_config(self.config)
+        set_autostart(False)
+        self._load_config_into_widgets()
+        self.scheduler.recompute_plan()
+        self.logger.info("已恢复默认配置。")
+
+    def _browse_edge(self) -> None:
+        selected = filedialog.askopenfilename(
+            title="选择 Microsoft Edge 可执行文件 (msedge.exe)",
+            filetypes=[("可执行文件", "*.exe"), ("所有文件", "*.*")],
+        )
+        if selected:
+            self.var_edge_path.set(selected)
+
+    # ---------- Actions & State Binding ----------
+
+    def _on_start_clicked(self) -> None:
+        if self.orchestrator.start():
+            self.logger.info("已触发手动启动任务。")
+
+    def _on_pause_clicked(self) -> None:
+        paused = self.orchestrator.toggle_pause()
+        self.pause_btn.config(text="继续" if paused else "暂停")
+
+    def _on_stop_clicked(self) -> None:
+        self.orchestrator.stop()
+
+    def _on_manual_login_clicked(self) -> None:
+        self.orchestrator.open_manual_login_browser_async()
+
+    def _on_oauth_clicked(self) -> None:
+        self.logger.info("正在打开微软移动端 OAuth 授权页面...")
+
+        def _done(ok: bool, msg: str) -> None:
+            if not self._exiting:
+                self.root.after(
+                    0,
+                    lambda: messagebox.showinfo("OAuth 授权", msg)
+                    if ok
+                    else messagebox.showwarning("OAuth 授权", msg),
+                )
+
+        self.orchestrator.run_oauth_authorization_async(on_done=_done)
+
+    def _apply_snapshot(self, s: TaskSnapshot) -> None:
+        status_map = {
+            "IDLE": ("状态：空闲", "#0078D4"),
+            "RUNNING": ("状态：运行中", "#107C10"),
+            "COOLDOWN": ("状态：冷却休眠中", "#C76A00"),
+            "PAUSED": ("状态：已暂停", "#7A7574"),
+            "WAITING_USER": ("状态：等待人工处理", "#B00020"),
+            "COMPLETED": ("状态：今日已完成", "#107C10"),
+            "ERROR": ("状态：运行异常", "#B00020"),
+        }
+        badge_text, color = status_map.get(s.status, (f"状态：{s.status}", "#333333"))
+        self.status_badge_var.set(badge_text)
+        self.status_badge_label.config(foreground=color)
+        self.detail_var.set(s.status_detail)
+        self.balance_var.set(f"当前总积分：{s.total_balance}" if s.total_balance > 0 else "")
+
+        pc_target = max(1, s.pc_target_points)
+        self.pc_prog_text.set(
+            f"{s.pc_points} / {s.pc_target_points} 分 (上限 {s.pc_max_points} · 已搜 {s.pc_searches_done} 次)"
+        )
+        self.pc_progressbar.config(maximum=pc_target, value=min(s.pc_points, pc_target))
+
+        combined_pts = s.daily_set_points + s.more_act_points
+        combined_max = max(1, s.daily_set_max_points + s.more_act_max_points)
+        if s.more_act_total > 0:
+            self.daily_set_text.set(
+                f"每日集 {s.daily_set_done}/{s.daily_set_total} ({s.daily_set_points}分) · "
+                f"更多活动 {s.more_act_done}/{s.more_act_total} ({s.more_act_points}分)"
+            )
+        else:
+            self.daily_set_text.set(
+                f"每日集 {s.daily_set_done}/{s.daily_set_total} ({s.daily_set_points}/{s.daily_set_max_points}分) · 更多活动 暂无"
+            )
+        self.daily_set_progressbar.config(maximum=combined_max, value=min(combined_pts, combined_max))
+
+        if s.mobile_checkin_done:
+            streak_txt = f" (连续 {s.mobile_checkin_streak} 天)" if s.mobile_checkin_streak > 0 else ""
+            self.checkin_text.set(f"状态：已完成 ✓{streak_txt}")
+        else:
+            self.checkin_text.set("状态：未完成")
+        self.checkin_label.config(foreground="#107C10" if s.mobile_checkin_done else "#555555")
+        self.oauth_state_text.set("OAuth：已授权 ✓" if s.oauth_connected else "OAuth：未授权")
+
+        read_max = max(1, s.mobile_read_max_points)
+        self.read_prog_text.set(
+            f"{s.mobile_read_count} / {s.mobile_read_max_count} 次 ({s.mobile_read_points} / {s.mobile_read_max_points} 分)"
+        )
+        self.read_progressbar.config(maximum=read_max, value=min(s.mobile_read_points, read_max))
+
+        # Button enablement
+        running = s.status in ("RUNNING", "COOLDOWN", "PAUSED", "WAITING_USER")
+        self.start_btn.config(state=tk.DISABLED if running else tk.NORMAL)
+        self.pause_btn.config(
+            state=tk.NORMAL if s.status in ("RUNNING", "COOLDOWN", "PAUSED") else tk.DISABLED,
+            text="继续" if s.status == "PAUSED" else "暂停",
+        )
+        self.stop_btn.config(state=tk.NORMAL if running else tk.DISABLED)
+
+        # Intervention banner
+        if s.status == "WAITING_USER" and s.intervention_message:
+            self.intervention_msg_var.set(s.intervention_message)
+            if not self.intervention_frame.winfo_ismapped():
+                self.intervention_frame.pack(fill=tk.X, pady=(0, 8), before=self.start_btn.master)
+        else:
+            if self.intervention_frame.winfo_ismapped():
+                self.intervention_frame.pack_forget()
+
+        # Update tray tooltip
+        if self._tray_icon is not None:
+            try:
+                self._tray_icon.set_tooltip(f"Bing Rewards 助手 - {badge_text}")
+            except Exception:
+                pass
+
+    def _drain_log_queue(self) -> None:
+        if self._exiting:
+            return
+        inserted = False
+        new_batch: list[tuple[str, str]] = []
+        while True:
+            try:
+                level, line = self._log_queue.get_nowait()
+            except queue.Empty:
+                break
+            new_batch.append((level, line))
+            self.log_text.config(state=tk.NORMAL)
+            tag = level if level in ("WARNING", "ERROR") else ""
+            if tag:
+                self.log_text.insert(tk.END, line + "\n", tag)
+            else:
+                self.log_text.insert(tk.END, line + "\n")
+            inserted = True
+
+        if inserted:
+            # Trim old lines to keep memory & UI snappy during long tray sessions
+            line_count = int(self.log_text.index("end-1c").split(".")[0])
+            if line_count > MAX_LOG_LINES_IN_UI:
+                self.log_text.delete("1.0", f"{line_count - MAX_LOG_LINES_IN_UI}.0")
+            self.log_text.see(tk.END)
+            self.log_text.config(state=tk.DISABLED)
+
+            # Live-append into Log Center when viewing active bing_rewards.log
+            if self.var_log_file.get() == LOG_FILE_PATH.name:
+                sel_level = self.var_log_level.get() or "ALL"
+                kw = self.var_log_keyword.get().strip()
+                kw_low = kw.lower()
+                matched = [
+                    (lv, ln)
+                    for lv, ln in new_batch
+                    if (sel_level == "ALL" or lv == sel_level)
+                    and (not kw_low or kw_low in ln.lower())
+                ]
+                if matched:
+                    self._log_center_lines.extend(matched)
+                    if len(self._log_center_lines) > 1500:
+                        self._log_center_lines = self._log_center_lines[-1500:]
+                    self.log_center_text.config(state=tk.NORMAL)
+                    for lv, ln in matched:
+                        tag = lv if lv in ("WARNING", "ERROR", "CRITICAL") else ""
+                        if tag:
+                            self.log_center_text.insert(tk.END, ln + "\n", tag)
+                        else:
+                            self.log_center_text.insert(tk.END, ln + "\n")
+                    if kw:
+                        self._highlight_keyword_in_log_center(kw)
+                    if self.var_log_autoscroll.get():
+                        self.log_center_text.see(tk.END)
+                    self.log_center_text.config(state=tk.DISABLED)
+                    self.log_center_count_var.set(
+                        f"共 {len(self._log_center_lines)} 行 ({LOG_FILE_PATH.name})"
+                    )
+
+        self.root.after(150, self._drain_log_queue)
+
+    # ---------- System Tray ----------
+
+    def _start_tray(self) -> None:
+        self._tray_icon = WindowsTrayIcon(
+            title="Bing Rewards 自动化助手",
+            on_show=lambda: self.root.after(0, self._show_window),
+            on_start=lambda: self.root.after(0, self._on_start_clicked),
+            on_pause=lambda: self.root.after(0, self._on_pause_clicked),
+            on_exit=lambda: self.root.after(0, self._exit_app),
+        )
+        self._tray_icon.start()
+
+    def _show_window(self) -> None:
+        self.root.deiconify()
+        self.root.state("normal")
+        self.root.lift()
+        self.root.focus_force()
+        # Automatically refresh points when restored from system tray (including after autostart)
+        self.root.after(200, self._auto_refresh_points)
+
+    def _hide_to_tray(self) -> None:
+        self.root.withdraw()
+        if not self._tray_notified_hide and self._tray_icon is not None:
+            self._tray_notified_hide = True
+            try:
+                self._tray_icon.notify("助手已最小化到系统托盘，后台定时与任务将继续运行。", "Bing Rewards 助手")
+            except Exception:
+                pass
+
+    def _on_window_close(self) -> None:
+        if self.config.minimize_to_tray_on_close:
+            self._hide_to_tray()
+        else:
+            self._exit_app()
+
+    def _exit_app(self) -> None:
+        if self._exiting:
+            return
+        self._exiting = True
+        self.scheduler.stop()
+        self.orchestrator.stop()
+        if self._tray_icon is not None:
+            try:
+                self._tray_icon.stop()
+            except Exception:
+                pass
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
+
+    def run(self) -> None:
+        self.root.mainloop()

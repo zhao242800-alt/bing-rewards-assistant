@@ -243,11 +243,13 @@ def test_pc_points_parsing_and_lockscreen_flags() -> None:
     assert res.max_points == 60
     assert res.available_points == 9000
 
-    args = build_edge_launch_args(bypass_proxy=True)
+    args = build_edge_launch_args(bypass_proxy=True, window_mode="minimized")
     assert "--disable-background-timer-throttling" in args
     assert "--disable-backgrounding-occluded-windows" in args
     assert "--disable-features=CalculateNativeWinOcclusion" in args
     assert "--no-proxy-server" in args
+    assert "--mute-audio" in args
+    assert "--mute-audio" not in build_edge_launch_args(bypass_proxy=True, window_mode="normal")
 
 
 def test_scheduler_random_window_and_catchup(tmp_path: Path) -> None:
@@ -753,5 +755,30 @@ def test_more_activities_parsing_and_state_persistence(tmp_path: Path) -> None:
         10,
         15,
     )
+
+
+def test_mobile_checkin_streak_active_not_confused_with_today_done() -> None:
+    """hva_dailystreaks_mobile_progress=True from previous day must NOT mark today checked in."""
+    sample = {
+        "response": {
+            "balance": 4100,
+            "country": "cn",
+            "counters": {
+                "DailyCheckIn_Sapphire20261210": "1;0;5;0;2026-12-10T02:52:31+00:00;2026-12-10T02:52:31+00:00;2026-12-10T02:52:31+00:00;1"
+            },
+            "promotions": [
+                {
+                    "name": "level_info",
+                    "attributes": {
+                        "hva_dailystreaks_mobile_days": "1",
+                        "hva_dailystreaks_mobile_progress": "True",
+                    },
+                }
+            ],
+        }
+    }
+    prog = parse_dapi_me_progress(sample, today_yyyymmdd="20261211")
+    assert prog.checkin_done is False
+    assert prog.checkin_streak == 1
 
 

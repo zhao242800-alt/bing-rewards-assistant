@@ -213,8 +213,8 @@ def parse_dapi_me_progress(
                 progress.pc_points_per_search = int(attrs["points_per_pc_search"])
             if str(attrs.get("hva_dailystreaks_mobile_days", "")).isdigit() and progress.checkin_streak == 0:
                 progress.checkin_streak = int(attrs["hva_dailystreaks_mobile_days"])
-            if str(attrs.get("hva_dailystreaks_mobile_progress", "")).lower() == "true":
-                progress.checkin_done = True
+            # Note: hva_dailystreaks_mobile_progress="True" stays True across days while streak is active;
+            # NEVER treat it as "checked in today" (use date-stamped DailyCheckIn_SapphireYYYYMMDD counter instead).
 
         # Detect PC Search promotion (e.g. WW_NewLevel3_search_PC)
         is_pc_search = (

@@ -169,6 +169,8 @@ def build_edge_launch_args(
         *size_args,
         "--lang=zh-CN",
     ]
+    if window_mode == "minimized":
+        args.append("--mute-audio")
     if bypass_proxy:
         args.append("--no-proxy-server")
     return args
@@ -776,13 +778,35 @@ class EdgeBrowserSession:
     ) -> None:
         try:
             pick_idx = random.randint(0, 4)
+            stay_same_tab = self.config.edge_window_mode == "minimized"
             js_locate = f"""
             (() => {{
-                const links = Array.from(document.querySelectorAll('#b_results li.b_algo h2 a'))
+                const videoPatterns = [
+                    'bilibili.com', 'douyin.com', 'v.qq.com', 'youku.com', 'iqiyi.com',
+                    'ixigua.com', 'kuaishou.com', 'youtube.com', 'youtu.be', 'tv.cctv.com',
+                    'mgtv.com', 'acfun.cn', 'haokan.baidu.com', '/videos', '/video/', 'video.'
+                ];
+                const isVideoUrl = (href) => {{
+                    const low = (href || '').toLowerCase();
+                    return videoPatterns.some(p => low.includes(p));
+                }};
+                const allLinks = Array.from(document.querySelectorAll('#b_results li.b_algo h2 a'))
                     .filter(a => a.href && a.href.startsWith('http'));
+                const nonVideoLinks = allLinks.filter(a => !isVideoUrl(a.href));
+                const links = nonVideoLinks.length ? nonVideoLinks : ({'[]' if stay_same_tab else 'allLinks'});
                 if (!links.length) return null;
                 const idx = Math.min({pick_idx}, links.length - 1);
                 const el = links[idx];
+                if ({'true' if stay_same_tab else 'false'}) {{
+                    // Force same-tab navigation & block JS window.open('_blank') / mousedown target reset
+                    el.setAttribute('target', '_self');
+                    el.addEventListener('click', () => el.setAttribute('target', '_self'), {{ capture: true, once: true }});
+                    document.querySelectorAll('base[target]').forEach(b => b.setAttribute('target', '_self'));
+                    window.open = function(url) {{
+                        if (url && typeof url === 'string') window.location.href = url;
+                        return window;
+                    }};
+                }}
                 el.scrollIntoView({{block: 'center'}});
                 const r = el.getBoundingClientRect();
                 if (r.width <= 0 || r.height <= 0) return null;
@@ -803,9 +827,12 @@ class EdgeBrowserSession:
             after_targets = self._list_page_targets()
             new_targets = [t for t in after_targets if t.get("id") not in before_ids]
             if new_targets:
+                if stay_same_tab:
+                    self.apply_window_mode("minimized")
                 self._dwell_and_close_tabs(new_targets, check_cancel)
             elif page.get_url() != before_url:
                 try:
+                    page.wait_dom_ready(timeout=10.0)
                     page.mouse_wheel(
                         random.randint(260, 880),
                         random.randint(200, 560),
@@ -1017,10 +1044,21 @@ class EdgeBrowserSession:
                 targetLink = document.querySelector(`a[data-bi-id*="${{offerId}}"], [data-bi-id*="${{offerId}}"] a, a[href*="${{offerId}}"]`);
             }}
         """
+        stay_same_tab = self.config.edge_window_mode == "minimized"
         js_find_and_scroll = f"""
         (() => {{
             {js_locator_body}
             if (!targetLink) return null;
+            if ({'true' if stay_same_tab else 'false'}) {{
+                // Force same-tab navigation & block JS window.open('_blank') / mousedown target reset
+                targetLink.setAttribute('target', '_self');
+                targetLink.addEventListener('click', () => targetLink.setAttribute('target', '_self'), {{ capture: true, once: true }});
+                document.querySelectorAll('base[target]').forEach(b => b.setAttribute('target', '_self'));
+                window.open = function(url) {{
+                    if (url && typeof url === 'string') window.location.href = url;
+                    return window;
+                }};
+            }}
             targetLink.scrollIntoView({{block: 'center', behavior: 'instant'}});
             return (targetLink.innerText || '').trim().slice(0, 60);
         }})()
@@ -1055,7 +1093,21 @@ class EdgeBrowserSession:
         after_targets = self._list_page_targets()
         new_targets = [t for t in after_targets if t.get("id") not in before_target_ids]
         if new_targets:
+            if stay_same_tab:
+                self.apply_window_mode("minimized")
             self._dwell_and_close_tabs(new_targets, check_cancel)
+        elif stay_same_tab:
+            # Same-tab navigation dwell: scroll slightly like a user viewing the task page
+            try:
+                page.wait_dom_ready(timeout=10.0)
+                page.mouse_wheel(
+                    random.randint(260, 880),
+                    random.randint(200, 560),
+                    random.randint(200, 420),
+                )
+                self._sleep_checked(random.uniform(1.0, 2.0), check_cancel)
+            except Exception:
+                pass
         return True
 
     def capture_mobile_oauth_code(

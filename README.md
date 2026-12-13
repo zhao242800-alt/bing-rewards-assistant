@@ -64,7 +64,7 @@
 ## 环境要求
 
 - **操作系统**：Windows 10 / Windows 11
-- **Python**：Python 3.13 或更高版本（安装时包含标准库 `tkinter` 即可，无需 `pip install` 任何第三方包）
+- **Python**：**已内置便携精简版 Python 3.13 运行时（`runtime/python/`，含标准库与 Tkinter）**，开箱即用，无需本机额外安装 Python 或 `pip install` 任何包（若删除 `runtime/` 也可自动回退使用系统已安装的 Python 3.12+）
 - **浏览器**：本机已安装 Microsoft Edge（自动检测默认安装路径，也可在设置页手动指定 `msedge.exe`）
 - **网络**：默认面向 `cn.bing.com` 国内直连（绕过系统代理，可在设置页关闭）
 
@@ -83,8 +83,8 @@ cd bing-rewards-assistant
 
 ### 第 2 步：启动助手
 
-- **日常使用（推荐）**：直接双击目录中的 `启动助手(无黑框).vbs`。
-- **排查问题 / 看终端输出**：双击 `启动助手(带控制台日志).bat`，或命令行运行 `python app.py`。
+- **日常使用（推荐，免装 Python）**：直接双击目录中的 `启动助手(无黑框).vbs`（自动优先使用内置 `runtime/python/pythonw.exe` 静默拉起图形界面）。
+- **排查问题 / 看终端输出**：双击 `启动助手(带控制台日志).bat`，或命令行运行 `runtime\python\python.exe app.py`。
 
 ### 第 3 步：首次登录专属 Edge（仅需一次）
 
@@ -180,6 +180,8 @@ bing-rewards-assistant/
 ├── app.py                        # 程序入口（单实例互斥锁 + 启动参数）
 ├── 启动助手(无黑框).vbs           # Windows 日常无黑框启动脚本
 ├── 启动助手(带控制台日志).bat      # Windows 排错用控制台启动脚本
+├── runtime/
+│   └── python/                   # 内置独立精简版 Python 3.13 运行时（含 Tkinter，无需系统装 Python）
 ├── requirements.txt              # 零第三方运行依赖说明
 ├── LICENSE                       # MIT 开源许可证
 ├── README.md                     # 本使用说明书
@@ -209,10 +211,10 @@ bing-rewards-assistant/
 ## 常见问题 (FAQ)
 
 <details>
-<summary><b>1. 双击 <code>启动助手(无黑框).vbs</code> 没反应或闪退？</b></summary>
+<summary><b>1. 双击 <code>启动助手(无黑框).vbs</code> 没反应、闪退或报错找不到文件？</b></summary>
 
 请双击 `启动助手(带控制台日志).bat` 查看具体报错：
-- 确认已安装 Python 3.13+（命令行 `py -3.13 --version` 可正常输出）；
+- 确认下载解压后的目录里包含 `runtime/python/pythonw.exe`（若下载旧版本或精简包，则需本机安装 Python 3.13+ 并勾选 `Add python.exe to PATH` / `py launcher`）；
 - 确认程序未在右下角系统托盘中已运行（程序有单实例保护）。
 </details>
 
@@ -248,6 +250,13 @@ pytest tests/test_core.py -v
 ---
 
 ## 更新日志
+
+### 2026-12-13
+- **内置独立便携 Python 3.13 运行时（开箱即用，无需本机预先安装 Python）**：
+  - 新增 `runtime/python/`（精简提取标准库 `python313.zip`、`Tkinter/Tcl`、`SSL`、`SQLite3`、`ctypes` 与最小 DLL 集，总计约 25 MB），解决在未安装 Python 或缺少 `pyw` 启动器的电脑上双击 `.vbs` 报错 `80070002` 的问题；
+  - 升级 `启动助手(无黑框).vbs` 与 `启动助手(带控制台日志).bat`，按「项目内置运行时 → 系统多版本 Python → PATH」顺序自动探测，全部缺失时给出清晰中文弹窗提示。
+- **修复「参数设置」页面无法使用鼠标滚轮滚动的问题**：
+  - 为设置页画布与各子控件绑定 `<MouseWheel>` 事件并防下拉框误改选项，同时将底部「保存配置 / 恢复默认配置」按钮栏固定显示。
 
 ### 2026-12-11
 - **修复后台最小化模式下 Edge 偶发弹到最顶层的问题**：

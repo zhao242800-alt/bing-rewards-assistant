@@ -585,9 +585,21 @@ class BingRewardsApp:
             messagebox.showerror("导出失败", f"导出 CSV 失败：{exc}")
 
     def _build_settings_tab(self) -> None:
+        # Pin Save / Reset bar at bottom so it stays visible without scrolling
+        save_bar = ttk.Frame(self.settings_tab)
+        save_bar.pack(side=tk.BOTTOM, fill=tk.X, pady=(8, 2))
+        ttk.Button(save_bar, text="保存配置", command=self._save_settings_clicked, width=14).pack(
+            side=tk.LEFT, padx=(0, 8)
+        )
+        ttk.Button(save_bar, text="恢复默认配置", command=self._reset_settings_clicked, width=14).pack(side=tk.LEFT)
+        ttk.Separator(self.settings_tab, orient="horizontal").pack(side=tk.BOTTOM, fill=tk.X, pady=(6, 0))
+
         # Scrollable canvas so all settings fit comfortably on any screen DPI
-        canvas = tk.Canvas(self.settings_tab, highlightthickness=0)
-        scrollbar = ttk.Scrollbar(self.settings_tab, orient="vertical", command=canvas.yview)
+        scroll_container = ttk.Frame(self.settings_tab)
+        scroll_container.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
+
+        canvas = tk.Canvas(scroll_container, highlightthickness=0)
+        scrollbar = ttk.Scrollbar(scroll_container, orient="vertical", command=canvas.yview)
         inner = ttk.Frame(canvas, padding=(4, 4, 12, 8))
 
         inner.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
@@ -597,6 +609,8 @@ class BingRewardsApp:
 
         canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+        self._settings_canvas = canvas
+        self.root.bind_all("<MouseWheel>", self._on_settings_mousewheel, add="+")
 
         # Group 1: Tasks & Targets
         g1 = ttk.LabelFrame(inner, text="任务范围与每日目标", padding=8)
@@ -640,13 +654,15 @@ class BingRewardsApp:
         grid2.pack(fill=tk.X)
         ttk.Label(grid2, text="冷却模式:").grid(row=0, column=0, sticky=tk.W, pady=3)
         self.var_cooldown_mode = tk.StringVar()
-        ttk.Combobox(
+        cb_cooldown = ttk.Combobox(
             grid2,
             textvariable=self.var_cooldown_mode,
             values=["adaptive", "fixed_batch"],
             state="readonly",
             width=14,
-        ).grid(row=0, column=1, sticky=tk.W, padx=(6, 16))
+        )
+        cb_cooldown.grid(row=0, column=1, sticky=tk.W, padx=(6, 16))
+        cb_cooldown.bind("<MouseWheel>", self._on_settings_mousewheel)
         ttk.Label(grid2, text="adaptive=连续不加分触发 / fixed_batch=固定分批", foreground="#666666").grid(
             row=0, column=2, columnspan=3, sticky=tk.W
         )
@@ -723,13 +739,15 @@ class BingRewardsApp:
         row_wm.pack(fill=tk.X, pady=(4, 2))
         ttk.Label(row_wm, text="Edge 窗口模式:").pack(side=tk.LEFT)
         self.var_edge_window_mode = tk.StringVar()
-        ttk.Combobox(
+        cb_edge_mode = ttk.Combobox(
             row_wm,
             textvariable=self.var_edge_window_mode,
             values=["minimized", "small_corner", "normal"],
             state="readonly",
             width=14,
-        ).pack(side=tk.LEFT, padx=(6, 10))
+        )
+        cb_edge_mode.pack(side=tk.LEFT, padx=(6, 10))
+        cb_edge_mode.bind("<MouseWheel>", self._on_settings_mousewheel)
         ttk.Label(
             row_wm,
             text="minimized=最小化后台不抢焦点 / small_corner=右下角小窗 / normal=正常大窗",
@@ -747,11 +765,45 @@ class BingRewardsApp:
         self.custom_kw_text = tk.Text(g4, height=4, wrap=tk.WORD)
         self.custom_kw_text.pack(fill=tk.X, pady=(4, 0))
 
-        # Save / Reset buttons
-        save_bar = ttk.Frame(inner)
-        save_bar.pack(fill=tk.X, pady=(8, 4))
-        ttk.Button(save_bar, text="保存配置", command=self._save_settings_clicked, width=14).pack(side=tk.LEFT, padx=(0, 8))
-        ttk.Button(save_bar, text="恢复默认配置", command=self._reset_settings_clicked, width=14).pack(side=tk.LEFT)
+    def _on_settings_mousewheel(self, event: tk.Event) -> str | None:
+        """Scroll settings canvas when wheeling anywhere inside the Settings tab."""
+        canvas = getattr(self, "_settings_canvas", None)
+        if canvas is None:
+            return None
+        try:
+            if self.notebook.select() != str(self.settings_tab):
+                return None
+            target = self.root.winfo_containing(event.x_root, event.y_root) or event.widget
+        except tk.TclError:
+            return None
+        if target is None:
+            return None
+
+        settings_prefix = str(self.settings_tab)
+        target_str = str(target)
+        if target_str != settings_prefix and not target_str.startswith(settings_prefix + "."):
+            return None
+
+        # Let custom keywords Text scroll itself only when its content actually overflows
+        if target is self.custom_kw_text:
+            try:
+                if self.custom_kw_text.yview() != (0.0, 1.0):
+                    return None
+            except tk.TclError:
+                return None
+
+        bbox = canvas.bbox("all")
+        if not bbox or (bbox[3] - bbox[1]) <= canvas.winfo_height():
+            return "break" if isinstance(target, ttk.Combobox) else None
+
+        delta = getattr(event, "delta", 0)
+        if delta:
+            units = -int(delta / 120)
+            if units == 0:
+                units = -1 if delta > 0 else 1
+            canvas.yview_scroll(units, "units")
+            return "break"
+        return None
 
     # ---------- Config Sync ----------
 

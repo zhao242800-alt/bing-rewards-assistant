@@ -782,3 +782,29 @@ def test_mobile_checkin_streak_active_not_confused_with_today_done() -> None:
     assert prog.checkin_streak == 1
 
 
+def test_tray_taskbar_recreate_and_wakeup_handlers(monkeypatch) -> None:
+    import src.win_tray as wt
+
+    shown: list[bool] = []
+    tray = wt.WindowsTrayIcon(
+        title="Test",
+        on_show=lambda: shown.append(True),
+        on_start=lambda: None,
+        on_pause=lambda: None,
+        on_exit=lambda: None,
+    )
+    tray._hwnd = 12345
+    tray._hicon = 67890
+    tray._icon_added = True
+
+    calls: list[int] = []
+    monkeypatch.setattr(wt._shell32, "Shell_NotifyIconW", lambda op, _nid: calls.append(op) or True)
+    monkeypatch.setattr(wt._user32, "KillTimer", lambda *_a: True)
+
+    assert tray._wndproc(12345, wt.WM_TASKBARCREATED, 0, 0) == 0
+    assert calls == [wt.NIM_ADD]
+    assert tray._wndproc(12345, wt.WM_SHOW_EXISTING_APP, 0, 0) == 0
+    assert shown == [True]
+
+
+

@@ -55,13 +55,21 @@ def main(argv: list[str] | None = None) -> int:
 
     mutex = _acquire_single_instance_mutex()
     if mutex is False:
-        import tkinter as tk
-        from tkinter import messagebox
+        if not args.minimized:
+            try:
+                from src.win_tray import wake_existing_instance
 
-        root = tk.Tk()
-        root.withdraw()
-        messagebox.showinfo("Bing Rewards 助手", "程序已经在运行中（请查看右下角系统托盘图标）。")
-        root.destroy()
+                if wake_existing_instance():
+                    return 0
+            except Exception:
+                pass
+            import tkinter as tk
+            from tkinter import messagebox
+
+            root = tk.Tk()
+            root.withdraw()
+            messagebox.showinfo("Bing Rewards 助手", "程序已经在运行中（请查看右下角系统托盘图标）。")
+            root.destroy()
         return 0
 
     try:

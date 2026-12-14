@@ -22,11 +22,15 @@ HWND = wintypes.HANDLE
 WM_NULL = 0x0000
 WM_DESTROY = 0x0002
 WM_CLOSE = 0x0010
+WM_TIMER = 0x0113
 WM_USER = 0x0400
 WM_TRAYICON = WM_USER + 20
 WM_LBUTTONUP = 0x0202
 WM_LBUTTONDBLCLK = 0x0203
 WM_RBUTTONUP = 0x0205
+TRAY_RETRY_TIMER_ID = 1
+TRAY_WINDOW_TITLE = "BingRewardsAssistantTrayHost"
+ASFW_ANY = 0xFFFFFFFF
 
 NIM_ADD = 0x00000000
 NIM_MODIFY = 0x00000001
@@ -135,6 +139,16 @@ _user32.TrackPopupMenu.argtypes = [
     ctypes.c_int, HWND, wintypes.LPVOID,
 ]
 _user32.TrackPopupMenu.restype = wintypes.BOOL
+_user32.RegisterWindowMessageW.argtypes = [wintypes.LPCWSTR]
+_user32.RegisterWindowMessageW.restype = wintypes.UINT
+_user32.SetTimer.argtypes = [HWND, WPARAM, wintypes.UINT, wintypes.LPVOID]
+_user32.SetTimer.restype = WPARAM
+_user32.KillTimer.argtypes = [HWND, WPARAM]
+_user32.KillTimer.restype = wintypes.BOOL
+_user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+_user32.FindWindowW.restype = HWND
+_user32.AllowSetForegroundWindow.argtypes = [wintypes.DWORD]
+_user32.AllowSetForegroundWindow.restype = wintypes.BOOL
 _user32.CreateIconFromResourceEx.argtypes = [
     ctypes.c_char_p, wintypes.DWORD, wintypes.BOOL,
     wintypes.DWORD, ctypes.c_int, ctypes.c_int, wintypes.UINT,
@@ -147,6 +161,18 @@ _kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
 _kernel32.GetModuleHandleW.restype = HINSTANCE
 _shell32.Shell_NotifyIconW.argtypes = [wintypes.DWORD, ctypes.POINTER(NOTIFYICONDATAW)]
 _shell32.Shell_NotifyIconW.restype = wintypes.BOOL
+
+WM_TASKBARCREATED = _user32.RegisterWindowMessageW("TaskbarCreated")
+WM_SHOW_EXISTING_APP = _user32.RegisterWindowMessageW("BingRewardsAssistantShowMain")
+
+
+def wake_existing_instance() -> bool:
+    """Ask an already-running tray host window to reveal and focus the main GUI."""
+    hwnd = _user32.FindWindowW(None, TRAY_WINDOW_TITLE)
+    if not hwnd:
+        return False
+    _user32.AllowSetForegroundWindow(ASFW_ANY)
+    return bool(_user32.PostMessageW(hwnd, WM_SHOW_EXISTING_APP, 0, 0))
 
 
 def build_tray_icon_dib(size: int = 32) -> bytes:
@@ -236,6 +262,8 @@ class WindowsTrayIcon:
         self._wndproc_ref = WNDPROC(self._wndproc)
         self._ready = threading.Event()
         self._stopped = False
+        self._icon_added = False
+        self._add_retry_count = 0
         self._thread: threading.Thread | None = None
 
     def start(self) -> None:
@@ -266,6 +294,10 @@ class WindowsTrayIcon:
         self._stopped = True
         if self._hwnd:
             try:
+                _user32.KillTimer(self._hwnd, TRAY_RETRY_TIMER_ID)
+            except Exception:
+                pass
+            try:
                 nid = self._make_nid(0)
                 _shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(nid))
             except Exception:
@@ -274,6 +306,27 @@ class WindowsTrayIcon:
                 _user32.PostMessageW(self._hwnd, WM_CLOSE, 0, 0)
             except Exception:
                 pass
+
+    def _ensure_tray_icon(self) -> bool:
+        if not self._hwnd or self._stopped:
+            return False
+        nid = self._make_nid(NIF_MESSAGE | NIF_ICON | NIF_TIP)
+        nid.uCallbackMessage = WM_TRAYICON
+        nid.hIcon = self._hicon
+        nid.szTip = self._title
+        op = NIM_MODIFY if self._icon_added else NIM_ADD
+        ok = bool(_shell32.Shell_NotifyIconW(op, ctypes.byref(nid)))
+        if not ok and op == NIM_MODIFY:
+            ok = bool(_shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid)))
+        if ok:
+            self._icon_added = True
+            self._add_retry_count = 0
+            _user32.KillTimer(self._hwnd, TRAY_RETRY_TIMER_ID)
+            return True
+        if self._add_retry_count < 30:
+            self._add_retry_count += 1
+            _user32.SetTimer(self._hwnd, TRAY_RETRY_TIMER_ID, 2000, None)
+        return False
 
     def _make_nid(self, flags: int) -> NOTIFYICONDATAW:
         nid = NOTIFYICONDATAW()
@@ -320,6 +373,18 @@ class WindowsTrayIcon:
             _user32.DestroyMenu(hmenu)
 
     def _wndproc(self, hwnd: HWND, msg: int, wparam: int, lparam: int) -> int:
+        if WM_TASKBARCREATED and msg == WM_TASKBARCREATED:
+            # Re-register tray icon after Explorer login shell finishes loading or restarts
+            self._icon_added = False
+            self._add_retry_count = 0
+            self._ensure_tray_icon()
+            return 0
+        if WM_SHOW_EXISTING_APP and msg == WM_SHOW_EXISTING_APP:
+            self._on_show()
+            return 0
+        if msg == WM_TIMER and wparam == TRAY_RETRY_TIMER_ID:
+            self._ensure_tray_icon()
+            return 0
         if msg == WM_TRAYICON:
             event = lparam & 0xFFFF
             if event in (WM_LBUTTONUP, WM_LBUTTONDBLCLK):
@@ -348,15 +413,11 @@ class WindowsTrayIcon:
         _user32.RegisterClassExW(ctypes.byref(wc))
 
         self._hwnd = _user32.CreateWindowExW(
-            0, class_name, "BingRewardsTray", 0, 0, 0, 0, 0, None, None, hinst, None
+            0, class_name, TRAY_WINDOW_TITLE, 0, 0, 0, 0, 0, None, None, hinst, None
         )
         self._hicon = create_native_hicon()
 
-        nid = self._make_nid(NIF_MESSAGE | NIF_ICON | NIF_TIP)
-        nid.uCallbackMessage = WM_TRAYICON
-        nid.hIcon = self._hicon
-        nid.szTip = self._title
-        _shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid))
+        self._ensure_tray_icon()
         self._ready.set()
 
         msg = wintypes.MSG()

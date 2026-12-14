@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.wintypes as wintypes
+import logging
 import struct
 import threading
 from typing import Callable
@@ -105,7 +106,7 @@ class POINT(ctypes.Structure):
 
 
 _user32 = ctypes.windll.user32
-_shell32 = ctypes.windll.shell32
+_shell32 = ctypes.WinDLL("shell32", use_last_error=True)
 _kernel32 = ctypes.windll.kernel32
 
 _user32.DefWindowProcW.argtypes = [HWND, wintypes.UINT, WPARAM, LPARAM]
@@ -149,6 +150,10 @@ _user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
 _user32.FindWindowW.restype = HWND
 _user32.AllowSetForegroundWindow.argtypes = [wintypes.DWORD]
 _user32.AllowSetForegroundWindow.restype = wintypes.BOOL
+_user32.SendMessageW.argtypes = [HWND, wintypes.UINT, WPARAM, LPARAM]
+_user32.SendMessageW.restype = LRESULT
+_user32.GetParent.argtypes = [HWND]
+_user32.GetParent.restype = HWND
 _user32.CreateIconFromResourceEx.argtypes = [
     ctypes.c_char_p, wintypes.DWORD, wintypes.BOOL,
     wintypes.DWORD, ctypes.c_int, ctypes.c_int, wintypes.UINT,
@@ -235,6 +240,21 @@ def create_native_hicon() -> HICON:
     return _user32.LoadIconW(None, ctypes.cast(IDI_APPLICATION, wintypes.LPCWSTR))
 
 
+def apply_tk_window_icon(tk_root) -> int | None:
+    """Apply the native Rewards HICON to a Tkinter root window's titlebar/taskbar."""
+    try:
+        tk_root.update_idletasks()
+        hwnd = _user32.GetParent(tk_root.winfo_id()) or tk_root.winfo_id()
+        hicon = create_native_hicon()
+        if hwnd and hicon:
+            _user32.SendMessageW(hwnd, 0x0080, 0, hicon)  # WM_SETICON ICON_SMALL
+            _user32.SendMessageW(hwnd, 0x0080, 1, hicon)  # WM_SETICON ICON_BIG
+            return int(hicon)
+    except Exception:
+        pass
+    return None
+
+
 class WindowsTrayIcon:
     """Native Windows system tray icon with menu, double/left click restore, and notifications."""
 
@@ -250,12 +270,14 @@ class WindowsTrayIcon:
         on_start: Callable[[], None],
         on_pause: Callable[[], None],
         on_exit: Callable[[], None],
+        logger: logging.Logger | None = None,
     ) -> None:
         self._title = title[:127]
         self._on_show = on_show
         self._on_start = on_start
         self._on_pause = on_pause
         self._on_exit = on_exit
+        self._logger = logger
 
         self._hwnd: HWND | None = None
         self._hicon: HICON | None = None
@@ -315,14 +337,20 @@ class WindowsTrayIcon:
         nid.hIcon = self._hicon
         nid.szTip = self._title
         op = NIM_MODIFY if self._icon_added else NIM_ADD
+        ctypes.set_last_error(0)
         ok = bool(_shell32.Shell_NotifyIconW(op, ctypes.byref(nid)))
+        err = ctypes.get_last_error()
         if not ok and op == NIM_MODIFY:
+            ctypes.set_last_error(0)
             ok = bool(_shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid)))
+            err = ctypes.get_last_error()
         if ok:
             self._icon_added = True
             self._add_retry_count = 0
             _user32.KillTimer(self._hwnd, TRAY_RETRY_TIMER_ID)
             return True
+        if self._add_retry_count == 0 and self._logger is not None:
+            self._logger.warning("系统托盘图标注册失败 (Win32 err=%s)，将自动重试。", err)
         if self._add_retry_count < 30:
             self._add_retry_count += 1
             _user32.SetTimer(self._hwnd, TRAY_RETRY_TIMER_ID, 2000, None)

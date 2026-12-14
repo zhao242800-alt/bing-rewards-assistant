@@ -6,30 +6,25 @@ Set shell = CreateObject("WScript.Shell")
 scriptDir = fso.GetParentFolderName(WScript.ScriptFullName)
 appPath = fso.BuildPath(scriptDir, "app.py")
 
-' 1. Prefer bundled portable Python runtime inside the project (zero install required)
-pythonwPath = fso.BuildPath(scriptDir, "runtime\python\pythonw.exe")
+' 1. Prefer system Python 3.13+ (runs at full Medium Integrity outside sandboxed folders)
+Dim candidates, c
+candidates = Array( _
+    shell.ExpandEnvironmentStrings("%LOCALAPPDATA%\Programs\Python\Python313\pythonw.exe"), _
+    shell.ExpandEnvironmentStrings("%LOCALAPPDATA%\Programs\Python\Python314\pythonw.exe"), _
+    "C:\Program Files\Python313\pythonw.exe", _
+    "C:\Program Files\Python314\pythonw.exe", _
+    fso.BuildPath(scriptDir, "runtime\python\pythonw.exe") _
+)
+pythonwPath = ""
 usePyw = False
+For Each c In candidates
+    If fso.FileExists(c) Then
+        pythonwPath = c
+        Exit For
+    End If
+Next
 
-' 2. Fallback to system Python installations
-If Not fso.FileExists(pythonwPath) Then
-    Dim candidates, c
-    candidates = Array( _
-        shell.ExpandEnvironmentStrings("%LOCALAPPDATA%\Programs\Python\Python313\pythonw.exe"), _
-        shell.ExpandEnvironmentStrings("%LOCALAPPDATA%\Programs\Python\Python314\pythonw.exe"), _
-        shell.ExpandEnvironmentStrings("%LOCALAPPDATA%\Programs\Python\Python312\pythonw.exe"), _
-        "C:\Program Files\Python313\pythonw.exe", _
-        "C:\Program Files\Python314\pythonw.exe" _
-    )
-    pythonwPath = ""
-    For Each c In candidates
-        If fso.FileExists(c) Then
-            pythonwPath = c
-            Exit For
-        End If
-    Next
-End If
-
-' 3. Fallback to pyw.exe / pythonw.exe on Windows PATH
+' 2. Fallback to pyw.exe / pythonw.exe on Windows PATH
 If pythonwPath = "" Then
     If shell.Run("cmd /c where pyw.exe >nul 2>&1", 0, True) = 0 Then
         pythonwPath = "pyw"
@@ -40,7 +35,7 @@ If pythonwPath = "" Then
         Dim errMsg, errTitle
         errMsg = ChrW(&H672A) & ChrW(&H627E) & ChrW(&H5230) & ChrW(&H5185) & ChrW(&H7F6E) & " Python " & _
                  ChrW(&H8FD0) & ChrW(&H884C) & ChrW(&H65F6) & " (runtime\python\pythonw.exe)" & ChrW(&HFF0C) & _
-                 ChrW(&H4E14) & ChrW(&H7CFB) & ChrW(&H7EDF) & ChrW(&H672A) & ChrW(&H5B89) & ChrW(&H88C5) & " Python 3.12+." & _
+                 ChrW(&H4E14) & ChrW(&H7CFB) & ChrW(&H7EDF) & ChrW(&H672A) & ChrW(&H5B89) & ChrW(&H88C5) & " Python 3.13+." & _
                  vbCrLf & vbCrLf & ChrW(&H8BF7) & ChrW(&H786E) & ChrW(&H8BA4) & ChrW(&H5B8C) & ChrW(&H6574) & _
                  ChrW(&H89E3) & ChrW(&H538B) & ChrW(&H9879) & ChrW(&H76EE) & ChrW(&H5305) & ChrW(&HFF0C) & _
                  ChrW(&H6216) & ChrW(&H4ECE) & " python.org " & ChrW(&H5B89) & ChrW(&H88C5) & " Python 3.13 " & _

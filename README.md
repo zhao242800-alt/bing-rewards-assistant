@@ -83,8 +83,8 @@ cd bing-rewards-assistant
 
 ### 第 2 步：启动助手
 
-- **日常使用（推荐，免装 Python）**：直接双击目录中的 `启动助手(无黑框).vbs`（自动优先使用内置 `runtime/python/pythonw.exe` 静默拉起图形界面）。
-- **排查问题 / 看终端输出**：双击 `启动助手(带控制台日志).bat`，或命令行运行 `runtime\python\python.exe app.py`。
+- **日常使用（推荐，免装 Python）**：直接双击目录中的 `启动助手(无黑框).vbs`（优先调用系统 Python 3.13+，未安装时自动使用项目内置 `runtime/python/pythonw.exe`）。
+- **排查问题 / 看终端输出**：双击 `启动助手(带控制台日志).bat`，或命令行运行 `python app.py` / `runtime\python\python.exe app.py`。
 
 ### 第 3 步：首次登录专属 Edge（仅需一次）
 
@@ -252,8 +252,9 @@ pytest tests/test_core.py -v
 ## 更新日志
 
 ### 2026-12-14
-- **开机自启托盘显示与重复双击唤起修复**：
-  - 修复刚开机登录桌面、任务栏尚未就绪时托盘图标可能注册失败的问题：为 [win_tray.py](src/win_tray.py) 增加失败自动重试定时器及 `TaskbarCreated` 广播监听（Explorer 就绪或重启后自动补挂图标）；
+- **开机自启托盘显示、UIPI 权限隔离与重复双击唤起修复**：
+  - 修复在部分受沙箱/低完整性标记目录下优先调用 `runtime/python/pythonw.exe` 导致 `Shell_NotifyIconW` 触发 UIPI `ERROR_ACCESS_DENIED (5)`、托盘图标无法显示的问题：调整 `.vbs`/`.bat` 优先使用系统 Python 3.13+，未安装时自动回退内置 `runtime/python/`；
+  - 修复刚开机登录桌面、任务栏尚未就绪时托盘图标可能注册失败的问题：为 [win_tray.py](src/win_tray.py) 增加失败日志记录、自动重试定时器及 `TaskbarCreated` 广播监听（Explorer 就绪或重启后自动补挂图标），并为主窗口标题栏/任务栏应用同款图标；
   - 当后台已有开机自启的静默实例运行时，再次双击 `启动助手(无黑框).vbs` 将直接把隐藏的主窗口唤起到前台，而不是仅弹窗提示；
   - 保存开机自启配置时同步重置 `StartupApproved\Run` 启用标记，防止曾在任务管理器禁用过导致自启失效。
 

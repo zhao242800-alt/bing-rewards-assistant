@@ -19,7 +19,7 @@ from .logging_setup import export_log_lines, list_log_files, read_and_filter_log
 from .orchestrator import RewardsOrchestrator, TaskSnapshot
 from .paths import LOG_DIR, LOG_FILE_PATH
 from .scheduler import DailyScheduler
-from .win_tray import WindowsTrayIcon
+from .win_tray import WindowsTrayIcon, apply_tk_window_icon
 
 MAX_LOG_LINES_IN_UI = 600
 
@@ -63,9 +63,14 @@ class BingRewardsApp:
         self.config.autostart_enabled = is_autostart_enabled()
 
         self.root = tk.Tk()
+        if self._start_minimized:
+            self.root.withdraw()
         self.root.title("Bing Rewards 自动化助手 v1.0")
         self.root.geometry("820x620")
         self.root.minsize(760, 560)
+        self._window_hicon: int | None = None
+        if not self._start_minimized:
+            self._window_hicon = apply_tk_window_icon(self.root)
         self.root.attributes("-topmost", self.config.topmost)
         self.root.protocol("WM_DELETE_WINDOW", self._on_window_close)
 
@@ -1081,11 +1086,14 @@ class BingRewardsApp:
             on_start=lambda: self.root.after(0, self._on_start_clicked),
             on_pause=lambda: self.root.after(0, self._on_pause_clicked),
             on_exit=lambda: self.root.after(0, self._exit_app),
+            logger=self.logger,
         )
         self._tray_icon.start()
 
     def _show_window(self) -> None:
         self.root.deiconify()
+        if self._window_hicon is None:
+            self._window_hicon = apply_tk_window_icon(self.root)
         self.root.state("normal")
         self.root.lift()
         self.root.focus_force()

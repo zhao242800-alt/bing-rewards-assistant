@@ -51,7 +51,7 @@ echo [启动] Python: "%PY_EXE%"
 
 :check_err
 set "EXIT_CODE=%ERRORLEVEL%"
-echo [%date% %time%] ExitCode=%EXIT_CODE%>> "%BAT_LOG%"
+(echo [%date% %time%] ExitCode=%EXIT_CODE%) >> "%BAT_LOG%"
 if not "%EXIT_CODE%"=="0" (
     echo.
     echo [错误] 程序异常退出 ^(ExitCode=%EXIT_CODE%^)，请查看上方输出或 logs\startup_error.log / logs\bing_rewards.log

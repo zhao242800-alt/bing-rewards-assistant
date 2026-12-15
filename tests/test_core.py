@@ -833,4 +833,17 @@ def test_app_boot_trace_and_fatal_reporting(tmp_path: Path, monkeypatch) -> None
     assert "RuntimeError: boom_boot" in err_log.read_text(encoding="utf-8")
 
 
+def test_oauth_url_fragment_and_error_extraction() -> None:
+    from src.mobile_rewards import extract_oauth_code_from_url, extract_oauth_error_from_url
+
+    assert extract_oauth_code_from_url("https://login.live.com/oauth20_desktop.srf#code=M.C501_frag&lc=2052") == "M.C501_frag"
+    assert (
+        extract_oauth_error_from_url(
+            "https://login.live.com/oauth20_desktop.srf?error=access_denied&error_description=User+cancelled"
+        )
+        == "access_denied: User cancelled"
+    )
+    assert extract_oauth_error_from_url("https://login.live.com/oauth20_desktop.srf?code=abc") is None
+
+
 

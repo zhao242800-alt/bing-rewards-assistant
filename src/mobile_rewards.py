@@ -52,16 +52,37 @@ def build_mobile_oauth_authorize_url() -> str:
 
 
 def extract_oauth_code_from_url(url: str) -> str | None:
-    """Extract authorization code from oauth20_desktop.srf redirect URL."""
+    """Extract authorization code from oauth20_desktop.srf redirect URL (query or fragment)."""
     if not url:
         return None
     parsed = urllib.parse.urlparse(url)
     if "oauth20_desktop.srf" not in parsed.path.lower():
         return None
-    qs = urllib.parse.parse_qs(parsed.query)
-    codes = qs.get("code")
-    if codes and codes[0]:
-        return codes[0]
+    for raw_params in (parsed.query, parsed.fragment):
+        if not raw_params:
+            continue
+        qs = urllib.parse.parse_qs(raw_params)
+        codes = qs.get("code")
+        if codes and codes[0]:
+            return codes[0]
+    return None
+
+
+def extract_oauth_error_from_url(url: str) -> str | None:
+    """Extract OAuth error description if Microsoft redirected to oauth20_desktop.srf?error=..."""
+    if not url:
+        return None
+    parsed = urllib.parse.urlparse(url)
+    if "oauth20_desktop.srf" not in parsed.path.lower():
+        return None
+    for raw_params in (parsed.query, parsed.fragment):
+        if not raw_params:
+            continue
+        qs = urllib.parse.parse_qs(raw_params)
+        err = (qs.get("error") or [""])[0]
+        if err:
+            desc = (qs.get("error_description") or [""])[0]
+            return f"{err}: {desc}" if desc else err
     return None
 
 

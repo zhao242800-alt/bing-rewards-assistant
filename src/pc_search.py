@@ -30,6 +30,7 @@ from .mobile_rewards import (
     DailySetCard,
     build_mobile_oauth_authorize_url,
     extract_oauth_code_from_url,
+    extract_oauth_error_from_url,
 )
 from .paths import EDGE_PROFILE_DIR, ensure_directories
 
@@ -1117,24 +1118,50 @@ class EdgeBrowserSession:
     ) -> str:
         """Open Microsoft Mobile OAuth page in dedicated Edge and wait for redirect code."""
         auth_url = build_mobile_oauth_authorize_url()
-        self.start(force_visible=True)
-        oauth_tab = self._open_new_tab(auth_url)
+        page = self.start(force_visible=True)
+        opened_new_tab = False
+        if page.get_url().startswith("about:blank"):
+            oauth_tab = page
+            oauth_tab.navigate(auth_url, wait_ready_timeout=25.0)
+        else:
+            oauth_tab = self._open_new_tab(auth_url)
+            opened_new_tab = True
+
+        last_seen_url = ""
+        missing_polls = 0
         try:
             self.logger.info("已打开微软移动端 OAuth 授权页面，请在弹出的 Edge 窗口中完成登录确认...")
             deadline = time.monotonic() + timeout_seconds
             while time.monotonic() < deadline:
                 if check_cancel:
                     check_cancel()
-                # Check target list URLs (captures oauth20_desktop.srf even before DOM scripts run)
                 targets = self._list_page_targets()
-                matching = [t for t in targets if t.get("id") == oauth_tab.target_id]
-                if not matching:
-                    raise RuntimeError("授权窗口被提前关闭，未获取到授权码。")
-                current_url = str(matching[0].get("url", ""))
-                code = extract_oauth_code_from_url(current_url)
-                if code:
-                    return code
-                time.sleep(0.4)
+                # Scan all tabs in the dedicated Edge window in case login spawned a popup/tab
+                for t in targets:
+                    t_url = str(t.get("url", ""))
+                    if t.get("id") == oauth_tab.target_id and t_url:
+                        last_seen_url = t_url
+                    code = extract_oauth_code_from_url(t_url)
+                    if code:
+                        return code
+                    oauth_err = extract_oauth_error_from_url(t_url)
+                    if oauth_err:
+                        raise RuntimeError(f"微软 OAuth 返回错误: {oauth_err}")
+
+                if self._proc is not None and self._proc.poll() is not None:
+                    raise RuntimeError(
+                        f"授权窗口被提前关闭，未获取到授权码（最后页面: {last_seen_url or 'about:blank'}）。"
+                    )
+                if not targets:
+                    missing_polls += 1
+                    if missing_polls >= 4:
+                        raise RuntimeError(
+                            f"授权窗口被提前关闭，未获取到授权码（最后页面: {last_seen_url or 'unknown'}）。"
+                        )
+                else:
+                    missing_polls = 0
+                time.sleep(0.35)
             raise TimeoutError("等待移动端 OAuth 授权超时，请重试。")
         finally:
-            self._close_tab(oauth_tab)
+            if opened_new_tab:
+                self._close_tab(oauth_tab)

@@ -807,4 +807,30 @@ def test_tray_taskbar_recreate_and_wakeup_handlers(monkeypatch) -> None:
     assert shown == [True]
 
 
+def test_app_boot_trace_and_fatal_reporting(tmp_path: Path, monkeypatch) -> None:
+    import app as app_mod
+
+    log_dir = tmp_path / "logs"
+    trace_log = log_dir / "startup_trace.log"
+    err_log = log_dir / "startup_error.log"
+    marker = log_dir / ".boot_ok"
+
+    monkeypatch.setattr(app_mod, "LOGS_DIR", log_dir)
+    monkeypatch.setattr(app_mod, "STARTUP_TRACE_LOG", trace_log)
+    monkeypatch.setattr(app_mod, "STARTUP_ERROR_LOG", err_log)
+    monkeypatch.setattr(app_mod, "BOOT_OK_MARKER", marker)
+    monkeypatch.setattr(app_mod, "_show_fatal_box", lambda *_a: None)
+
+    app_mod._mark_boot_entered()
+    assert marker.is_file()
+
+    try:
+        raise RuntimeError("boom_boot")
+    except RuntimeError as exc:
+        app_mod._report_fatal_exception("测试阶段", exc)
+
+    assert "boom_boot" in trace_log.read_text(encoding="utf-8")
+    assert "RuntimeError: boom_boot" in err_log.read_text(encoding="utf-8")
+
+
 

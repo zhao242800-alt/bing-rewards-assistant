@@ -5,24 +5,79 @@ from __future__ import annotations
 import argparse
 import ctypes
 import ctypes.wintypes as wintypes
+from datetime import datetime
 import sys
+import threading
+import traceback
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from src.config import load_config  # noqa: E402
-from src.gui import BingRewardsApp  # noqa: E402
-from src.logging_setup import setup_logging  # noqa: E402
-from src.orchestrator import RewardsOrchestrator  # noqa: E402
-from src.paths import ensure_directories  # noqa: E402
-from src.scheduler import DailyScheduler  # noqa: E402
-from src.state_store import StateStore  # noqa: E402
-from src.token_store import TokenStore  # noqa: E402
-
 ERROR_ALREADY_EXISTS = 183
 MUTEX_NAME = "Global\\BingRewardsAssistantV1Mutex"
+LOGS_DIR = PROJECT_ROOT / "logs"
+STARTUP_TRACE_LOG = LOGS_DIR / "startup_trace.log"
+STARTUP_ERROR_LOG = LOGS_DIR / "startup_error.log"
+BOOT_OK_MARKER = LOGS_DIR / ".boot_ok"
+
+
+def _append_trace(line: str, path: Path = STARTUP_TRACE_LOG) -> None:
+    """Append a timestamped UTF-8 line to early startup log without raising."""
+    try:
+        LOGS_DIR.mkdir(parents=True, exist_ok=True)
+        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with path.open("a", encoding="utf-8", errors="replace") as fh:
+            fh.write(f"{ts} {line}\n")
+    except Exception:
+        pass
+
+
+def _mark_boot_entered() -> None:
+    """Signal VBS launcher that Python entered app.py cleanly."""
+    try:
+        LOGS_DIR.mkdir(parents=True, exist_ok=True)
+        BOOT_OK_MARKER.write_text(datetime.now().isoformat(), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _show_fatal_box(title: str, message: str) -> None:
+    """Show a native Win32 error box even if Tkinter itself failed to import."""
+    if sys.platform != "win32":
+        return
+    try:
+        ctypes.windll.user32.MessageBoxW(None, message, title, 0x10)
+    except Exception:
+        pass
+
+
+def _report_fatal_exception(stage: str, exc: BaseException) -> None:
+    tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+    _append_trace(f"[FATAL:{stage}] {type(exc).__name__}: {exc}", STARTUP_TRACE_LOG)
+    _append_trace(f"[FATAL:{stage}]\n{tb}", STARTUP_ERROR_LOG)
+    _show_fatal_box(
+        "Bing Rewards 助手启动失败",
+        f"阶段：{stage}\n错误：{type(exc).__name__}: {exc}\n\n详细报错已写入：\n{STARTUP_ERROR_LOG}",
+    )
+
+
+def _install_global_excepthooks() -> None:
+    orig_excepthook = sys.excepthook
+
+    def _sys_hook(exc_type, exc_val, exc_tb) -> None:
+        tb = "".join(traceback.format_exception(exc_type, exc_val, exc_tb))
+        _append_trace(f"[UNCAUGHT] {exc_type.__name__}: {exc_val}\n{tb}", STARTUP_ERROR_LOG)
+        orig_excepthook(exc_type, exc_val, exc_tb)
+
+    def _thread_hook(args) -> None:
+        tb = "".join(traceback.format_exception(args.exc_type, args.exc_value, args.exc_traceback))
+        name = getattr(args.thread, "name", "unknown")
+        _append_trace(f"[THREAD:{name}] {args.exc_type.__name__}: {args.exc_value}\n{tb}", STARTUP_ERROR_LOG)
+
+    sys.excepthook = _sys_hook
+    threading.excepthook = _thread_hook
 
 
 def _acquire_single_instance_mutex():
@@ -45,6 +100,11 @@ def _acquire_single_instance_mutex():
 
 
 def main(argv: list[str] | None = None) -> int:
+    _mark_boot_entered()
+    _append_trace(
+        f"[ENTER] exe={sys.executable} | py={sys.version.split()[0]} | cwd={Path.cwd()} | argv={sys.argv[1:]}"
+    )
+
     parser = argparse.ArgumentParser(description="Bing Rewards 自动化助手")
     parser.add_argument(
         "--minimized",
@@ -52,17 +112,20 @@ def main(argv: list[str] | None = None) -> int:
         help="启动后直接最小化到系统托盘（用于开机自启）",
     )
     args = parser.parse_args(argv)
+    _install_global_excepthooks()
 
     mutex = _acquire_single_instance_mutex()
     if mutex is False:
+        _append_trace(f"[MUTEX] already_running=True minimized={args.minimized}")
         if not args.minimized:
             try:
                 from src.win_tray import wake_existing_instance
 
                 if wake_existing_instance():
+                    _append_trace("[MUTEX] woke existing tray host window")
                     return 0
-            except Exception:
-                pass
+            except Exception as exc:
+                _append_trace(f"[MUTEX] wake failed: {exc}")
             import tkinter as tk
             from tkinter import messagebox
 
@@ -73,6 +136,15 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     try:
+        from src.config import load_config
+        from src.gui import BingRewardsApp
+        from src.logging_setup import setup_logging
+        from src.orchestrator import RewardsOrchestrator
+        from src.paths import ensure_directories
+        from src.scheduler import DailyScheduler
+        from src.state_store import StateStore
+        from src.token_store import TokenStore
+
         ensure_directories()
         config = load_config()
         state_store = StateStore()
@@ -85,6 +157,7 @@ def main(argv: list[str] | None = None) -> int:
                 ui_ref[0].push_log_from_thread(level, msg)
 
         logger = setup_logging(ui_callback=ui_log_sink)
+        _append_trace("[INIT] modules and logger initialized, launching GUI")
 
         app = BingRewardsApp(
             config=config,
@@ -109,12 +182,24 @@ def main(argv: list[str] | None = None) -> int:
         )
         ui_ref.append(app)
         logger.info("Bing Rewards 自动化助手启动完成。")
+        _append_trace("[READY] entering mainloop")
         app.run()
         return 0
+    except BaseException as exc:
+        if isinstance(exc, SystemExit):
+            raise
+        _report_fatal_exception("初始化/运行", exc)
+        return 1
     finally:
         if mutex and sys.platform == "win32":
             ctypes.windll.kernel32.CloseHandle(mutex)
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except SystemExit:
+        raise
+    except BaseException as exc:
+        _report_fatal_exception("入口启动", exc)
+        raise SystemExit(1)

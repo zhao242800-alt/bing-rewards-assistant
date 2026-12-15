@@ -213,9 +213,11 @@ bing-rewards-assistant/
 <details>
 <summary><b>1. 双击 <code>启动助手(无黑框).vbs</code> 没反应、闪退或报错找不到文件？</b></summary>
 
-请双击 `启动助手(带控制台日志).bat` 查看具体报错：
-- 确认下载解压后的目录里包含 `runtime/python/pythonw.exe`（若下载旧版本或精简包，则需本机安装 Python 3.13+ 并勾选 `Add python.exe to PATH` / `py launcher`）；
-- 确认程序未在右下角系统托盘中已运行（程序有单实例保护）。
+现在每次点击启动脚本都会在 `logs/` 下记录完整启动诊断日志，方便一秒定位问题：
+- `logs/launcher_vbs.log`：记录 `.vbs` 探测系统 Python 与内置 `runtime/python/` 的路径匹配、缺失文件校验及是否成功拉起 `app.py`；
+- `logs/startup_trace.log` / `logs/startup_error.log`：记录 `app.py` 入口参数及初始化阶段任何未捕获报错（弹窗同时给出完整报错堆栈）；
+- 也可以双击 `启动助手(带控制台日志).bat`（日志同步记录在 `logs/launcher_bat.log`），直接在终端看到完整输出；
+- 确认下载解压后的目录里完整包含 `runtime/python/pythonw.exe` 与 `python313.dll` 等文件（未被杀软隔离），且目录具有正常读写权限。
 </details>
 
 <details>
@@ -250,6 +252,12 @@ pytest tests/test_core.py -v
 ---
 
 ## 更新日志
+
+### 2026-12-15
+- **新增无黑框/控制台启动诊断日志与早期崩溃捕获**：
+  - 为 `启动助手(无黑框).vbs` 新增全程日志 `logs/launcher_vbs.log` 与 `4 秒` 启动握手检测（校验 `runtime/python/` 关键文件、记录候选 Python 探测过程；若 `pythonw.exe` 未能进入 `app.py` 会自动执行隐式诊断 `logs/launcher_vbs_diag.log` 并弹窗指引）；
+  - 为 [app.py](app.py) 增加入口追踪 `logs/startup_trace.log`、早期异常捕获 `logs/startup_error.log` 及原生报错弹窗（即便 `tkinter` 导入失败也可正常提示）；
+  - 为 `启动助手(带控制台日志).bat` 增加 `logs/launcher_bat.log` 日志记录，并在 `.gitattributes` 中强制 `.bat` / `.vbs` 保持 Windows CRLF 换行，防止批处理执行出现命令截断报错。
 
 ### 2026-12-14
 - **开机自启托盘显示、UIPI 权限隔离与重复双击唤起修复**：

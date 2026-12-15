@@ -14,11 +14,11 @@ from .paths import LOG_DIR, LOG_FILE_PATH, ensure_directories
 
 LogCallback = Callable[[str, str], None]
 _LOG_LEVEL_RE = re.compile(r"^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+\[(DEBUG|INFO|WARNING|ERROR|CRITICAL)\]")
-SESSION_LATEST_NAME = "session_latest.log"
-SESSION_PREV_NAME = "session_prev.log"
+FIRST_RUN_DIAG_NAME = "first_run_diag.log"
 DIAGNOSTIC_LOG_NAMES = (
-    SESSION_LATEST_NAME,
-    SESSION_PREV_NAME,
+    FIRST_RUN_DIAG_NAME,
+    "session_latest.log",
+    "session_prev.log",
     "startup_trace.log",
     "startup_error.log",
     "launcher_vbs.log",
@@ -43,7 +43,7 @@ class CallbackHandler(logging.Handler):
 
 
 class StartupWindowHandler(logging.Handler):
-    """Capture verbose DEBUG+ logs for the first N minutes after launch into session_latest.log."""
+    """Capture verbose DEBUG+ logs for the first N minutes on initial setup into first_run_diag.log."""
 
     def __init__(
         self,
@@ -62,12 +62,6 @@ class StartupWindowHandler(logging.Handler):
         self._window_expired_logged = False
 
         self.session_path.parent.mkdir(parents=True, exist_ok=True)
-        prev_path = self.session_path.with_name(SESSION_PREV_NAME)
-        if self.session_path.is_file() and self.session_path.stat().st_size > 0:
-            try:
-                self.session_path.replace(prev_path)
-            except OSError:
-                pass
         self._fh = self.session_path.open("w", encoding="utf-8", errors="replace")
 
     def emit(self, record: logging.LogRecord) -> None:
@@ -114,11 +108,15 @@ def setup_logging(
     max_bytes: int = 3 * 1024 * 1024,
     backup_count: int = 5,
     session_window_seconds: float = 900.0,
+    force_session_diag: bool = False,
 ) -> logging.Logger:
-    """Configure application logger with INFO logs + 15-min post-launch DEBUG session log."""
+    """Configure application logger with INFO logs and one-time first-run DEBUG diagnostic log."""
     ensure_directories()
+    diag_path = log_path.parent / FIRST_RUN_DIAG_NAME
+    enable_diag = force_session_diag or (not diag_path.exists())
+
     logger = logging.getLogger("bing_rewards")
-    logger.setLevel(logging.DEBUG)
+    logger.setLevel(logging.DEBUG if enable_diag else logging.INFO)
     logger.propagate = False
 
     # Clear existing handlers to avoid duplicate entries on re-init
@@ -141,12 +139,13 @@ def setup_logging(
     file_handler.setFormatter(fmt)
     logger.addHandler(file_handler)
 
-    session_handler = StartupWindowHandler(
-        log_path.parent / SESSION_LATEST_NAME,
-        window_seconds=session_window_seconds,
-    )
-    session_handler.setFormatter(fmt)
-    logger.addHandler(session_handler)
+    if enable_diag:
+        session_handler = StartupWindowHandler(
+            diag_path,
+            window_seconds=session_window_seconds,
+        )
+        session_handler.setFormatter(fmt)
+        logger.addHandler(session_handler)
 
     stream_handler = logging.StreamHandler()
     stream_handler.setLevel(logging.INFO)

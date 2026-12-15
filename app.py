@@ -111,6 +111,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="启动后直接最小化到系统托盘（用于开机自启）",
     )
+    parser.add_argument(
+        "--diag",
+        action="store_true",
+        help="强制记录一次启动后 15 分钟详细诊断日志",
+    )
     args = parser.parse_args(argv)
     _install_global_excepthooks()
 
@@ -156,7 +161,7 @@ def main(argv: list[str] | None = None) -> int:
             if ui_ref:
                 ui_ref[0].push_log_from_thread(level, msg)
 
-        logger = setup_logging(ui_callback=ui_log_sink)
+        logger = setup_logging(ui_callback=ui_log_sink, force_session_diag=args.diag)
         import platform
 
         logger.debug(

@@ -863,11 +863,10 @@ def test_startup_session_window_logger_and_masking(tmp_path: Path, monkeypatch) 
     log_dir = tmp_path / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
     main_log = log_dir / "bing_rewards.log"
-    session_latest = log_dir / "session_latest.log"
-    session_latest.write_text("2026-12-14 09:00:00 [INFO] previous_session_line\n", encoding="utf-8")
+    first_diag = log_dir / "first_run_diag.log"
 
     ui_lines: list[tuple[str, str]] = []
-    # Use tiny 0.05s window to verify expiration behavior
+    # 1st launch (first_run_diag.log does not exist): records DEBUG inside 0.05s window + WARNING after
     logger = setup_logging(
         log_path=main_log,
         ui_callback=lambda lv, ln: ui_lines.append((lv, ln)),
@@ -882,25 +881,37 @@ def test_startup_session_window_logger_and_masking(tmp_path: Path, monkeypatch) 
         logger.removeHandler(h)
         h.close()
 
-    session_prev = log_dir / "session_prev.log"
-    assert session_prev.is_file()
-    assert "previous_session_line" in session_prev.read_text(encoding="utf-8")
-
-    latest_text = session_latest.read_text(encoding="utf-8")
+    latest_text = first_diag.read_text(encoding="utf-8")
     assert "dbg_inside_window" in latest_text
     assert "info_inside_window" in latest_text
     assert "dbg_after_window" not in latest_text
     assert "warn_after_window" in latest_text
 
+    # 2nd launch (first_run_diag.log already exists): skips detailed session logging & preserves first-run file
+    logger2 = setup_logging(
+        log_path=main_log,
+        ui_callback=lambda lv, ln: ui_lines.append((lv, ln)),
+        session_window_seconds=60.0,
+    )
+    logger2.debug("dbg_second_run_should_skip")
+    logger2.info("info_second_run")
+    for h in list(logger2.handlers):
+        logger2.removeHandler(h)
+        h.close()
+
+    assert "dbg_second_run_should_skip" not in first_diag.read_text(encoding="utf-8")
+    assert "info_second_run" not in first_diag.read_text(encoding="utf-8")
+
     # Main bing_rewards.log & UI callback remain clean INFO+ only
     main_text = main_log.read_text(encoding="utf-8")
     assert "dbg_inside_window" not in main_text
     assert "info_inside_window" in main_text
+    assert "info_second_run" in main_text
     assert all(lv != "DEBUG" for lv, _ in ui_lines)
 
     listed_names = [p.name for p in list_log_files(log_dir)]
-    assert listed_names == ["bing_rewards.log", "session_latest.log", "session_prev.log"]
-    assert any("dbg_inside_window" in ln for _, ln in read_and_filter_log(session_latest, level="DEBUG"))
+    assert listed_names == ["bing_rewards.log", "first_run_diag.log"]
+    assert any("dbg_inside_window" in ln for _, ln in read_and_filter_log(first_diag, level="DEBUG"))
 
 
 

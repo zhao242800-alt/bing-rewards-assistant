@@ -846,4 +846,61 @@ def test_oauth_url_fragment_and_error_extraction() -> None:
     assert extract_oauth_error_from_url("https://login.live.com/oauth20_desktop.srf?code=abc") is None
 
 
+def test_startup_session_window_logger_and_masking(tmp_path: Path, monkeypatch) -> None:
+    import time as time_mod
+    from src.logging_setup import list_log_files, read_and_filter_log, setup_logging
+    from src.pc_search import mask_oauth_url
+
+    assert (
+        mask_oauth_url("https://login.live.com/oauth20_desktop.srf?code=SECRET_CODE&lc=2052")
+        == "https://login.live.com/oauth20_desktop.srf?code=***&lc=2052"
+    )
+    assert (
+        mask_oauth_url("https://login.live.com/oauth20_desktop.srf#access_token=TOK123&expires_in=3600")
+        == "https://login.live.com/oauth20_desktop.srf#access_token=***&expires_in=3600"
+    )
+
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    main_log = log_dir / "bing_rewards.log"
+    session_latest = log_dir / "session_latest.log"
+    session_latest.write_text("2026-12-14 09:00:00 [INFO] previous_session_line\n", encoding="utf-8")
+
+    ui_lines: list[tuple[str, str]] = []
+    # Use tiny 0.05s window to verify expiration behavior
+    logger = setup_logging(
+        log_path=main_log,
+        ui_callback=lambda lv, ln: ui_lines.append((lv, ln)),
+        session_window_seconds=0.05,
+    )
+    logger.debug("dbg_inside_window")
+    logger.info("info_inside_window")
+    time_mod.sleep(0.08)
+    logger.debug("dbg_after_window")
+    logger.warning("warn_after_window")
+    for h in list(logger.handlers):
+        logger.removeHandler(h)
+        h.close()
+
+    session_prev = log_dir / "session_prev.log"
+    assert session_prev.is_file()
+    assert "previous_session_line" in session_prev.read_text(encoding="utf-8")
+
+    latest_text = session_latest.read_text(encoding="utf-8")
+    assert "dbg_inside_window" in latest_text
+    assert "info_inside_window" in latest_text
+    assert "dbg_after_window" not in latest_text
+    assert "warn_after_window" in latest_text
+
+    # Main bing_rewards.log & UI callback remain clean INFO+ only
+    main_text = main_log.read_text(encoding="utf-8")
+    assert "dbg_inside_window" not in main_text
+    assert "info_inside_window" in main_text
+    assert all(lv != "DEBUG" for lv, _ in ui_lines)
+
+    listed_names = [p.name for p in list_log_files(log_dir)]
+    assert listed_names == ["bing_rewards.log", "session_latest.log", "session_prev.log"]
+    assert any("dbg_inside_window" in ln for _, ln in read_and_filter_log(session_latest, level="DEBUG"))
+
+
 

@@ -254,6 +254,9 @@ pytest tests/test_core.py -v
 ## 更新日志
 
 ### 2026-12-15
+- **新增软件打开后 15 分钟详细运行诊断日志（`logs/session_latest.log`）**：
+  - 每次打开程序自动轮转生成本次专属诊断日志 `logs/session_latest.log`（上一轮自动备份为 `logs/session_prev.log`），记录打开软件后 **15 分钟内全部 `DEBUG` + `INFO` 运行细节**（含系统环境快照、托盘图标注册结果、Edge 启动参数、自动刷新积分与脱敏后的 OAuth 页面跳转轨迹），超时后继续保留 `WARNING/ERROR` 记录；
+  - `logs/bing_rewards.log` 与主界面实时日志区仍保持简洁 `INFO+` 输出，且在 **「日志中心」** 下拉框可直接切换查看与导出 `session_latest.log`、`session_prev.log`、`startup_trace.log`、`launcher_vbs.log` 等全部诊断日志。
 - **新增无黑框/控制台启动诊断日志与早期崩溃捕获**：
   - 为 `启动助手(无黑框).vbs` 新增全程日志 `logs/launcher_vbs.log` 与 `4 秒` 启动握手检测（校验 `runtime/python/` 关键文件、记录候选 Python 探测过程；若 `pythonw.exe` 未能进入 `app.py` 会自动执行隐式诊断 `logs/launcher_vbs_diag.log` 并弹窗指引）；
   - 为 [app.py](app.py) 增加入口追踪 `logs/startup_trace.log`、早期异常捕获 `logs/startup_error.log` 及原生报错弹窗（即便 `tkinter` 导入失败也可正常提示）；

@@ -157,6 +157,23 @@ def main(argv: list[str] | None = None) -> int:
                 ui_ref[0].push_log_from_thread(level, msg)
 
         logger = setup_logging(ui_callback=ui_log_sink)
+        import platform
+
+        logger.debug(
+            "启动诊断快照 | OS=%s | Python=%s (%s) | mode=%s | edge=%s | window_mode=%s | bypass_proxy=%s | autostart=%s | schedule=%s(%s-%s) | oauth_token=%s",
+            platform.platform(),
+            sys.version.split()[0],
+            sys.executable,
+            "minimized" if args.minimized else "normal",
+            config.resolved_edge_path() or "未检测到",
+            config.edge_window_mode,
+            config.bypass_proxy,
+            config.autostart_enabled,
+            config.schedule_enabled,
+            config.schedule_window_start,
+            config.schedule_window_end,
+            token_store.exists(),
+        )
         _append_trace("[INIT] modules and logger initialized, launching GUI")
 
         app = BingRewardsApp(

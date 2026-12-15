@@ -345,9 +345,12 @@ class WindowsTrayIcon:
             ok = bool(_shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid)))
             err = ctypes.get_last_error()
         if ok:
+            was_added = self._icon_added
             self._icon_added = True
             self._add_retry_count = 0
             _user32.KillTimer(self._hwnd, TRAY_RETRY_TIMER_ID)
+            if not was_added and self._logger is not None:
+                self._logger.debug("系统托盘图标注册成功 (hwnd=%s, hicon=%s)。", self._hwnd, self._hicon)
             return True
         if self._add_retry_count == 0 and self._logger is not None:
             self._logger.warning("系统托盘图标注册失败 (Win32 err=%s)，将自动重试。", err)
@@ -403,11 +406,15 @@ class WindowsTrayIcon:
     def _wndproc(self, hwnd: HWND, msg: int, wparam: int, lparam: int) -> int:
         if WM_TASKBARCREATED and msg == WM_TASKBARCREATED:
             # Re-register tray icon after Explorer login shell finishes loading or restarts
+            if self._logger is not None:
+                self._logger.debug("收到 TaskbarCreated 广播，重新注册系统托盘图标。")
             self._icon_added = False
             self._add_retry_count = 0
             self._ensure_tray_icon()
             return 0
         if WM_SHOW_EXISTING_APP and msg == WM_SHOW_EXISTING_APP:
+            if self._logger is not None:
+                self._logger.debug("收到重复启动唤起信号，恢复主窗口显示。")
             self._on_show()
             return 0
         if msg == WM_TIMER and wparam == TRAY_RETRY_TIMER_ID:

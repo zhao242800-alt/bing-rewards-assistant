@@ -40,6 +40,13 @@ REWARDS_DASHBOARD_URL = "https://rewards.bing.com/"
 REWARDS_FLYOUT_URL = "https://cn.bing.com/rewards/panelflyout?channel=bingflyout&partnerId=BingRewards"
 
 
+def mask_oauth_url(url: str) -> str:
+    """Redact sensitive OAuth query/fragment values before writing URLs into logs."""
+    if not url:
+        return ""
+    return re.sub(r"([?&#](?:code|access_token|refresh_token|id_token)=)[^&#]+", r"\1***", url, flags=re.IGNORECASE)
+
+
 def is_bing_search_url(url: str) -> bool:
     """Return True only for cn.bing.com / www.bing.com homepage or /search pages (excludes rewards/panelflyout)."""
     if not url:
@@ -1128,6 +1135,7 @@ class EdgeBrowserSession:
             opened_new_tab = True
 
         last_seen_url = ""
+        logged_urls: set[str] = set()
         missing_polls = 0
         try:
             self.logger.info("已打开微软移动端 OAuth 授权页面，请在弹出的 Edge 窗口中完成登录确认...")
@@ -1139,8 +1147,12 @@ class EdgeBrowserSession:
                 # Scan all tabs in the dedicated Edge window in case login spawned a popup/tab
                 for t in targets:
                     t_url = str(t.get("url", ""))
-                    if t.get("id") == oauth_tab.target_id and t_url:
-                        last_seen_url = t_url
+                    safe_url = mask_oauth_url(t_url)
+                    if safe_url and safe_url not in logged_urls:
+                        logged_urls.add(safe_url)
+                        self.logger.debug("OAuth 窗口页面跟踪: %s", safe_url[:200])
+                    if t.get("id") == oauth_tab.target_id and safe_url:
+                        last_seen_url = safe_url
                     code = extract_oauth_code_from_url(t_url)
                     if code:
                         return code

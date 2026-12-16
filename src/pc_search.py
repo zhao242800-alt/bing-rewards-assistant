@@ -249,7 +249,31 @@ class EdgeBrowserSession:
         except Exception:
             return []
 
-    def _open_new_tab(self, url: str = "about:blank") -> CDPPageClient:
+    def _open_new_tab(self, url: str = "about:blank", *, background: bool | None = None) -> CDPPageClient:
+        use_bg = (self.config.edge_window_mode == "minimized") if background is None else background
+        if use_bg and self._page is not None and not self._page.is_closed:
+            try:
+                res = self._page.send(
+                    "Target.createTarget",
+                    {"url": url, "background": True},
+                    timeout=8.0,
+                )
+                target_id = str(res.get("targetId", "") or "")
+                if target_id:
+                    ws_url = ""
+                    for t in self._list_page_targets():
+                        if t.get("id") == target_id:
+                            ws_url = str(t.get("webSocketDebuggerUrl", ""))
+                            break
+                    if not ws_url and self._debug_port:
+                        ws_url = f"ws://127.0.0.1:{self._debug_port}/devtools/page/{target_id}"
+                    if ws_url:
+                        tab = CDPPageClient(ws_url, target_id=target_id)
+                        tab.enable_domains()
+                        return tab
+            except Exception as exc:
+                self.logger.debug("后台新建标签页失败，回退常规创建: %s", exc)
+
         encoded = urllib.parse.quote(url, safe=":/?&=%+#-_.~")
         # Edge/Chromium >= 111 accepts PUT /json/new?url
         resp = http_request("PUT", self._cdp_http_url(f"/json/new?{encoded}"), timeout=8.0, bypass_proxy=True)
@@ -264,12 +288,22 @@ class EdgeBrowserSession:
             raise CDPError("新建标签页未返回 webSocketDebuggerUrl")
         tab = CDPPageClient(ws_url, target_id=target_id)
         tab.enable_domains()
+        if use_bg:
+            self.apply_window_mode("minimized")
         return tab
 
     def _close_tab(self, tab: CDPPageClient) -> None:
         tid = tab.target_id
         tab.close()
-        if tid and self._debug_port:
+        if not tid:
+            return
+        if self._page is not None and not self._page.is_closed:
+            try:
+                self._page.send("Target.closeTarget", {"targetId": tid}, timeout=3.0)
+                return
+            except Exception:
+                pass
+        if self._debug_port:
             try:
                 http_request("GET", self._cdp_http_url(f"/json/close/{tid}"), timeout=3.0, bypass_proxy=True)
             except Exception:
@@ -406,6 +440,62 @@ class EdgeBrowserSession:
     def restore_window(self) -> None:
         """Restore Edge to a normal visible window when user manual intervention is needed."""
         self.apply_window_mode("normal")
+
+    def _ensure_minimized_if_needed(self) -> None:
+        """Keep Edge minimized when configured, self-healing if Chromium ever restored it."""
+        if self.config.edge_window_mode != "minimized":
+            return
+        if self._page is None or self._page.is_closed:
+            return
+        try:
+            win_info = self._page.send(
+                "Browser.getWindowForTarget",
+                {"targetId": self._page.target_id},
+                timeout=3.0,
+            )
+            win_id = win_info.get("windowId")
+            if win_id is None:
+                return
+            bounds = self._page.send("Browser.getWindowBounds", {"windowId": win_id}, timeout=3.0)
+            state = str(bounds.get("bounds", {}).get("windowState", ""))
+            if state != "minimized":
+                self._page.send(
+                    "Browser.setWindowBounds",
+                    {"windowId": win_id, "bounds": {"windowState": "minimized"}},
+                    timeout=3.0,
+                )
+        except Exception:
+            pass
+
+    @staticmethod
+    def _install_same_tab_guard(page: CDPPageClient) -> None:
+        """Prevent links, base tags, mousedown/pointerdown rewrites, and window.open from opening new tabs."""
+        js = """
+        (() => {
+            document.querySelectorAll('base[target]').forEach(b => b.setAttribute('target', '_self'));
+            window.open = function(url) {
+                if (url && typeof url === 'string') window.location.href = url;
+                return window;
+            };
+            if (!window.__brForceSameTab) {
+                window.__brForceSameTab = true;
+                const forceSelf = (ev) => {
+                    const a = ev.target && ev.target.closest ? ev.target.closest('a') : null;
+                    if (a) {
+                        a.setAttribute('target', '_self');
+                        a.removeAttribute('rel');
+                    }
+                };
+                for (const evt of ['pointerdown', 'mousedown', 'mouseup', 'click']) {
+                    document.addEventListener(evt, forceSelf, { capture: true });
+                }
+            }
+        })()
+        """
+        try:
+            page.evaluate(js, timeout=4.0)
+        except Exception:
+            pass
 
     @property
     def page(self) -> CDPPageClient:
@@ -616,6 +706,7 @@ class EdgeBrowserSession:
         page = self.page
         if check_cancel:
             check_cancel()
+        self._ensure_minimized_if_needed()
 
         if not is_bing_search_url(page.get_url()):
             page.navigate(BING_CN_URL, wait_ready_timeout=25.0)
@@ -806,14 +897,7 @@ class EdgeBrowserSession:
                 const idx = Math.min({pick_idx}, links.length - 1);
                 const el = links[idx];
                 if ({'true' if stay_same_tab else 'false'}) {{
-                    // Force same-tab navigation & block JS window.open('_blank') / mousedown target reset
                     el.setAttribute('target', '_self');
-                    el.addEventListener('click', () => el.setAttribute('target', '_self'), {{ capture: true, once: true }});
-                    document.querySelectorAll('base[target]').forEach(b => b.setAttribute('target', '_self'));
-                    window.open = function(url) {{
-                        if (url && typeof url === 'string') window.location.href = url;
-                        return window;
-                    }};
                 }}
                 el.scrollIntoView({{block: 'center'}});
                 const r = el.getBoundingClientRect();
@@ -821,6 +905,8 @@ class EdgeBrowserSession:
                 return [idx + 1, r.left + r.width / 2, r.top + r.height / 2];
             }})()
             """
+            if stay_same_tab:
+                self._install_same_tab_guard(page)
             found = page.evaluate(js_locate, timeout=5.0)
             if not (isinstance(found, list) and len(found) == 3):
                 return
@@ -904,6 +990,7 @@ class EdgeBrowserSession:
         page = self.page
         if check_cancel:
             check_cancel()
+        self._ensure_minimized_if_needed()
 
         ds_n = sum(1 for sec, _ in tasks if sec == "daily_set")
         ma_n = sum(1 for sec, _ in tasks if sec == "more_activities")
@@ -1058,14 +1145,7 @@ class EdgeBrowserSession:
             {js_locator_body}
             if (!targetLink) return null;
             if ({'true' if stay_same_tab else 'false'}) {{
-                // Force same-tab navigation & block JS window.open('_blank') / mousedown target reset
                 targetLink.setAttribute('target', '_self');
-                targetLink.addEventListener('click', () => targetLink.setAttribute('target', '_self'), {{ capture: true, once: true }});
-                document.querySelectorAll('base[target]').forEach(b => b.setAttribute('target', '_self'));
-                window.open = function(url) {{
-                    if (url && typeof url === 'string') window.location.href = url;
-                    return window;
-                }};
             }}
             targetLink.scrollIntoView({{block: 'center', behavior: 'instant'}});
             return (targetLink.innerText || '').trim().slice(0, 60);
@@ -1081,6 +1161,8 @@ class EdgeBrowserSession:
         }})()
         """
         try:
+            if stay_same_tab:
+                self._install_same_tab_guard(page)
             label = page.evaluate(js_find_and_scroll, timeout=5.0)
             if label is None:
                 return False
@@ -1131,7 +1213,7 @@ class EdgeBrowserSession:
             oauth_tab = page
             oauth_tab.navigate(auth_url, wait_ready_timeout=25.0)
         else:
-            oauth_tab = self._open_new_tab(auth_url)
+            oauth_tab = self._open_new_tab(auth_url, background=False)
             opened_new_tab = True
 
         last_seen_url = ""

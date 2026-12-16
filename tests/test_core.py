@@ -914,4 +914,49 @@ def test_startup_session_window_logger_and_masking(tmp_path: Path, monkeypatch) 
     assert any("dbg_inside_window" in ln for _, ln in read_and_filter_log(first_diag, level="DEBUG"))
 
 
+def test_open_new_tab_uses_background_create_target_when_minimized(monkeypatch) -> None:
+    from src.pc_search import EdgeBrowserSession
+    import src.pc_search as pc_mod
+
+    sent_cmds: list[tuple[str, dict]] = []
+
+    class FakePage:
+        is_closed = False
+        target_id = "main_tid"
+
+        def send(self, method, params=None, timeout=5.0):
+            sent_cmds.append((method, params or {}))
+            if method == "Target.createTarget":
+                return {"targetId": "bg_tid_1"}
+            return {}
+
+    class FakeTabClient:
+        def __init__(self, ws_url, target_id=""):
+            self.ws_url = ws_url
+            self.target_id = target_id
+            self.domains_enabled = False
+
+        def enable_domains(self):
+            self.domains_enabled = True
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(pc_mod, "CDPPageClient", FakeTabClient)
+    sess = EdgeBrowserSession(AppConfig(edge_window_mode="minimized"), logging.getLogger("test_bg"))
+    sess._debug_port = 55555
+    sess._page = FakePage()
+    monkeypatch.setattr(
+        sess,
+        "_list_page_targets",
+        lambda: [{"id": "bg_tid_1", "webSocketDebuggerUrl": "ws://127.0.0.1:55555/devtools/page/bg_tid_1"}],
+    )
+
+    tab = sess._open_new_tab("https://rewards.bing.com/")
+    assert tab.target_id == "bg_tid_1"
+    assert sent_cmds[0] == ("Target.createTarget", {"url": "https://rewards.bing.com/", "background": True})
+    sess._close_tab(tab)
+    assert sent_cmds[1] == ("Target.closeTarget", {"targetId": "bg_tid_1"})
+
+
 

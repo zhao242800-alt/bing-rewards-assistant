@@ -12,6 +12,7 @@ import re
 import shutil
 import socket
 import subprocess
+import threading
 import time
 import urllib.parse
 from dataclasses import dataclass
@@ -96,6 +97,175 @@ _DISPOSABLE_PROFILE_PATHS = (
     "Default/Service Worker/CacheStorage",
 )
 
+_MINIMIZED_SAME_TAB_GUARD_JS = """
+(() => {
+    window.__brAllowPopups = false;
+    const isBlockedUrl = (raw) => {
+        if (!raw || typeof raw !== 'string') return false;
+        const s = raw.trim();
+        const low = s.toLowerCase();
+        if (!s || s === '#' || low.startsWith('javascript:') || low.startsWith('about:')) return false;
+        if (/^[a-z][a-z0-9+.-]*:/.test(low) && !low.startsWith('http://') && !low.startsWith('https://')) {
+            return true;
+        }
+        return /\\.(?:pdf|zip|rar|7z|exe|msi|apk|dmg)(?:$|[?#])/i.test(low);
+    };
+    try {
+        if (!window.__brOpenHooked) {
+            window.__brOpenHooked = true;
+            const origOpen = window.open ? window.open.bind(window) : null;
+            window.open = function(url, target, features) {
+                if (window.__brAllowPopups && origOpen) {
+                    return origOpen(url, target, features);
+                }
+                if (url && typeof url === 'string' && !isBlockedUrl(url)) {
+                    window.location.href = url;
+                }
+                return window;
+            };
+            const origFocus = window.focus ? window.focus.bind(window) : null;
+            window.focus = function() {
+                if (window.__brAllowPopups && origFocus) return origFocus();
+            };
+            const origAlert = window.alert ? window.alert.bind(window) : null;
+            window.alert = function(msg) {
+                if (window.__brAllowPopups && origAlert) return origAlert(msg);
+            };
+            const origConfirm = window.confirm ? window.confirm.bind(window) : null;
+            window.confirm = function(msg) {
+                if (window.__brAllowPopups && origConfirm) return origConfirm(msg);
+                return false;
+            };
+            const origPrompt = window.prompt ? window.prompt.bind(window) : null;
+            window.prompt = function(msg, d) {
+                if (window.__brAllowPopups && origPrompt) return origPrompt(msg, d);
+                return null;
+            };
+            if (window.Notification && typeof window.Notification.requestPermission === 'function') {
+                const origReq = window.Notification.requestPermission.bind(window.Notification);
+                window.Notification.requestPermission = function() {
+                    if (window.__brAllowPopups) return origReq();
+                    return Promise.resolve('denied');
+                };
+            }
+        }
+    } catch (e) {}
+
+    const stripTargets = () => {
+        if (window.__brAllowPopups) return;
+        document.querySelectorAll('base[target], form[target]').forEach(el => el.setAttribute('target', '_self'));
+        document.querySelectorAll('a[target], area[target]').forEach(el => {
+            el.setAttribute('target', '_self');
+            el.removeAttribute('rel');
+        });
+    };
+    stripTargets();
+
+    if (!window.__brForceSameTab) {
+        window.__brForceSameTab = true;
+        const findAnchor = (ev) => {
+            const path = ev.composedPath ? ev.composedPath() : [ev.target];
+            for (const node of path) {
+                if (node && node.tagName && (node.tagName === 'A' || node.tagName === 'AREA')) {
+                    return node;
+                }
+            }
+            return ev.target && ev.target.closest ? ev.target.closest('a, area') : null;
+        };
+        const forceSelf = (ev) => {
+            if (window.__brAllowPopups) return;
+            const a = findAnchor(ev);
+            if (a) {
+                a.setAttribute('target', '_self');
+                a.removeAttribute('rel');
+                a.removeAttribute('download');
+                const href = a.getAttribute('href') || a.href || '';
+                if (isBlockedUrl(href)) {
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                }
+            }
+            const form = ev.target && ev.target.closest ? ev.target.closest('form') : null;
+            if (form) form.setAttribute('target', '_self');
+        };
+        const blockAux = (ev) => {
+            if (window.__brAllowPopups) return;
+            forceSelf(ev);
+            if (ev.type === 'auxclick' || ev.ctrlKey || ev.metaKey || ev.shiftKey) {
+                const a = findAnchor(ev);
+                if (a && a.href && !isBlockedUrl(a.href)) {
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                    window.location.href = a.href;
+                }
+            }
+        };
+        for (const evt of ['pointerdown', 'mousedown', 'mouseup', 'click']) {
+            document.addEventListener(evt, forceSelf, { capture: true });
+            document.addEventListener(evt, forceSelf, { capture: false });
+        }
+        document.addEventListener('auxclick', blockAux, { capture: true });
+        window.addEventListener('beforeunload', (ev) => {
+            if (!window.__brAllowPopups && ev) {
+                try { delete ev.returnValue; } catch (e) {}
+            }
+        }, { capture: true });
+        document.addEventListener('DOMContentLoaded', stripTargets, { once: true });
+    }
+})()
+"""
+
+
+def _prepare_profile_preferences(profile_dir: Path) -> None:
+    """Keep Edge exit clean and block intrusive permission/popup dialogs in profile Preferences."""
+    default_dir = profile_dir / "Default"
+    default_dir.mkdir(parents=True, exist_ok=True)
+    pref_path = default_dir / "Preferences"
+    data: dict[str, Any] = {}
+    if pref_path.is_file():
+        try:
+            loaded = json.loads(pref_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                data = loaded
+        except Exception:
+            data = {}
+
+    profile = data.setdefault("profile", {})
+    if not isinstance(profile, dict):
+        profile = {}
+        data["profile"] = profile
+    profile["exit_type"] = "Normal"
+    profile["exited_cleanly"] = True
+
+    cs = profile.setdefault("default_content_setting_values", {})
+    if not isinstance(cs, dict):
+        cs = {}
+        profile["default_content_setting_values"] = cs
+    for key in (
+        "notifications",
+        "popups",
+        "geolocation",
+        "media_stream_mic",
+        "media_stream_camera",
+        "midi_sysex",
+        "sensors",
+        "local_network_access",
+        "local_network",
+        "loopback_network",
+        "automatic_downloads",
+    ):
+        cs[key] = 2
+
+    browser_sec = data.setdefault("browser", {})
+    if isinstance(browser_sec, dict):
+        browser_sec["has_seen_welcome_page"] = True
+        browser_sec["check_default_browser"] = False
+
+    try:
+        pref_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        pass
+
 
 @dataclass
 class PcPointsProgress:
@@ -158,6 +328,16 @@ def build_edge_launch_args(
         pos_x = max(0, right - w - 16)
         pos_y = max(0, bottom - h - 16)
         size_args = [f"--window-size={w},{h}", f"--window-position={pos_x},{pos_y}"]
+    elif window_mode == "minimized":
+        size_args = [
+            "--window-size=1280,820",
+            "--window-position=-32000,-32000",
+            "--start-minimized",
+            "--disable-notifications",
+            "--disable-session-crashed-bubble",
+            "--hide-crash-restore-bubble",
+            "--noerrdialogs",
+        ]
     else:
         size_args = ["--window-size=1280,820"]
 
@@ -231,6 +411,9 @@ class EdgeBrowserSession:
         self._proc: subprocess.Popen[bytes] | None = None
         self._debug_port: int = 0
         self._page: CDPPageClient | None = None
+        self._minimized_enforced: bool = False
+        self._watchdog_stop = threading.Event()
+        self._watchdog_thread: threading.Thread | None = None
 
     def _cdp_http_url(self, path: str) -> str:
         return f"http://127.0.0.1:{self._debug_port}{path}"
@@ -270,6 +453,8 @@ class EdgeBrowserSession:
                     if ws_url:
                         tab = CDPPageClient(ws_url, target_id=target_id)
                         tab.enable_domains()
+                        if self.config.edge_window_mode == "minimized" and use_bg:
+                            self._install_same_tab_guard(tab, register_on_new_doc=True)
                         return tab
             except Exception as exc:
                 self.logger.debug("后台新建标签页失败，回退常规创建: %s", exc)
@@ -328,6 +513,7 @@ class EdgeBrowserSession:
             raise RuntimeError("未检测到本地 Microsoft Edge，请在配置页手动指定 msedge.exe 路径。")
 
         mode = "normal" if force_visible else self.config.edge_window_mode
+        _prepare_profile_preferences(self.profile_dir)
         self._debug_port = _find_free_local_port()
         cmd = [
             edge_path,
@@ -343,6 +529,12 @@ class EdgeBrowserSession:
             self.config.bypass_proxy,
             edge_path,
         )
+
+        self._minimized_enforced = mode == "minimized"
+        if self._minimized_enforced:
+            self._start_minimized_watchdog()
+        else:
+            self._stop_minimized_watchdog()
 
         startupinfo = None
         if os.name == "nt":
@@ -368,6 +560,7 @@ class EdgeBrowserSession:
         target: dict[str, Any] | None = None
         while time.monotonic() < deadline:
             if self._proc.poll() is not None:
+                self._stop_minimized_watchdog()
                 raise RuntimeError(
                     "专属 Edge 进程启动后立即退出（可能同一专属 Profile 已被另一个窗口占用）。"
                 )
@@ -386,14 +579,77 @@ class EdgeBrowserSession:
             target_id=str(target.get("id", "")),
         )
         self._page.enable_domains()
+        if mode == "minimized":
+            self._install_same_tab_guard(self._page, register_on_new_doc=True)
         self.apply_window_mode(mode)
         return self._page
 
+    def _start_minimized_watchdog(self) -> None:
+        if os.name != "nt":
+            return
+        if self._watchdog_thread is not None and self._watchdog_thread.is_alive():
+            return
+        self._watchdog_stop.clear()
+
+        def _watch() -> None:
+            user32 = ctypes.windll.user32
+            ws_caption = 0x00C00000
+
+            @ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+            def _enum_cb(hwnd: int, _lparam: int) -> bool:
+                if not self._minimized_enforced or self._proc is None:
+                    return True
+                pid = wintypes.DWORD()
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                if pid.value != self._proc.pid:
+                    return True
+                if not user32.IsWindowVisible(hwnd):
+                    return True
+                style = user32.GetWindowLongW(hwnd, -16)  # GWL_STYLE
+                if (style & ws_caption) != ws_caption:
+                    return True
+                if not user32.IsIconic(hwnd):
+                    user32.ShowWindowAsync(hwnd, 7)  # SW_SHOWMINNOACTIVE
+                return True
+
+            while not self._watchdog_stop.is_set():
+                if self._minimized_enforced and self._proc is not None and self._proc.poll() is None:
+                    try:
+                        user32.EnumWindows(_enum_cb, 0)
+                    except Exception:
+                        pass
+                self._watchdog_stop.wait(0.05)
+
+        self._watchdog_thread = threading.Thread(
+            target=_watch, name="EdgeMinWatchdog", daemon=True
+        )
+        self._watchdog_thread.start()
+
+    def _stop_minimized_watchdog(self) -> None:
+        self._minimized_enforced = False
+        self._watchdog_stop.set()
+        if self._watchdog_thread is not None and self._watchdog_thread.is_alive():
+            self._watchdog_thread.join(timeout=0.5)
+        self._watchdog_thread = None
+
     def apply_window_mode(self, mode: str) -> None:
         """Apply minimized / small_corner / normal window bounds via CDP Browser domain."""
+        if mode == "minimized":
+            self._minimized_enforced = True
+            self._start_minimized_watchdog()
+        else:
+            self._stop_minimized_watchdog()
+
         if self._page is None or self._page.is_closed:
             return
         try:
+            if mode == "minimized":
+                self._install_same_tab_guard(self._page, register_on_new_doc=False)
+            else:
+                try:
+                    self._page.evaluate("window.__brAllowPopups = true;", timeout=2.0)
+                except Exception:
+                    pass
             win_info = self._page.send(
                 "Browser.getWindowForTarget",
                 {"targetId": self._page.target_id},
@@ -426,11 +682,29 @@ class EdgeBrowserSession:
                     timeout=5.0,
                 )
             elif mode == "normal":
+                left, top, right, bottom = _get_work_area()
+                w = min(1280, max(640, right - left - 32))
+                h = min(820, max(480, bottom - top - 32))
+                target_left = left + max(0, (right - left - w) // 2)
+                target_top = top + max(0, (bottom - top - h) // 2)
+                # Two-step bounds restore: Chromium ignores left/top while transitioning from minimized
+                self._page.send(
+                    "Browser.setWindowBounds",
+                    {"windowId": win_id, "bounds": {"windowState": "normal"}},
+                    timeout=5.0,
+                )
+                time.sleep(0.05)
                 self._page.send(
                     "Browser.setWindowBounds",
                     {
                         "windowId": win_id,
-                        "bounds": {"windowState": "normal", "width": 1280, "height": 820},
+                        "bounds": {
+                            "windowState": "normal",
+                            "left": target_left,
+                            "top": target_top,
+                            "width": w,
+                            "height": h,
+                        },
                     },
                     timeout=5.0,
                 )
@@ -468,32 +742,23 @@ class EdgeBrowserSession:
             pass
 
     @staticmethod
-    def _install_same_tab_guard(page: CDPPageClient) -> None:
-        """Prevent links, base tags, mousedown/pointerdown rewrites, and window.open from opening new tabs."""
-        js = """
-        (() => {
-            document.querySelectorAll('base[target]').forEach(b => b.setAttribute('target', '_self'));
-            window.open = function(url) {
-                if (url && typeof url === 'string') window.location.href = url;
-                return window;
-            };
-            if (!window.__brForceSameTab) {
-                window.__brForceSameTab = true;
-                const forceSelf = (ev) => {
-                    const a = ev.target && ev.target.closest ? ev.target.closest('a') : null;
-                    if (a) {
-                        a.setAttribute('target', '_self');
-                        a.removeAttribute('rel');
-                    }
-                };
-                for (const evt of ['pointerdown', 'mousedown', 'mouseup', 'click']) {
-                    document.addEventListener(evt, forceSelf, { capture: true });
-                }
-            }
-        })()
-        """
+    def _install_same_tab_guard(
+        page: CDPPageClient,
+        *,
+        register_on_new_doc: bool = False,
+    ) -> None:
+        """Prevent links, base/form tags, popups, dialogs, and custom schemes from leaving same-tab."""
+        if register_on_new_doc:
+            try:
+                page.send(
+                    "Page.addScriptToEvaluateOnNewDocument",
+                    {"source": _MINIMIZED_SAME_TAB_GUARD_JS},
+                    timeout=4.0,
+                )
+            except Exception:
+                pass
         try:
-            page.evaluate(js, timeout=4.0)
+            page.evaluate(_MINIMIZED_SAME_TAB_GUARD_JS, timeout=4.0)
         except Exception:
             pass
 
@@ -505,6 +770,7 @@ class EdgeBrowserSession:
 
     def close(self) -> None:
         """Close Edge cleanly and prune disposable caches (keeping login cookies intact)."""
+        self._stop_minimized_watchdog()
         if self._page is not None:
             try:
                 self._page.send("Browser.close", timeout=3.0)
@@ -846,15 +1112,19 @@ class EdgeBrowserSession:
     ) -> tuple[float, float] | None:
         js = f"""
         (() => {{
-            const el = document.querySelector({json.dumps(selector)});
-            if (!el) return null;
-            let r = el.getBoundingClientRect();
-            if (r.width <= 0 || r.height <= 0) return null;
-            if (r.top < 0 || r.bottom > window.innerHeight) {{
-                el.scrollIntoView({{block: 'center', behavior: 'instant'}});
-                r = el.getBoundingClientRect();
+            const nodes = Array.from(document.querySelectorAll({json.dumps(selector)}));
+            for (const el of nodes) {{
+                let r = el.getBoundingClientRect();
+                if (r.width <= 0 || r.height <= 0) continue;
+                if (r.top < 0 || r.bottom > window.innerHeight) {{
+                    el.scrollIntoView({{block: 'center', behavior: 'instant'}});
+                    r = el.getBoundingClientRect();
+                }}
+                if (r.width > 0 && r.height > 0) {{
+                    return [r.left + r.width / 2, r.top + r.height / 2];
+                }}
             }}
-            return [r.left + r.width / 2, r.top + r.height / 2];
+            return null;
         }})()
         """
         deadline = time.monotonic() + timeout
@@ -870,6 +1140,61 @@ class EdgeBrowserSession:
             time.sleep(0.25)
         return None
 
+    def _dwell_after_click_and_guard(
+        self,
+        page: CDPPageClient,
+        before_ids: set[Any],
+        before_url: str,
+        dwell_seconds: float,
+        stay_same_tab: bool,
+        check_cancel: Callable[[], None] | None,
+        *,
+        go_back: bool,
+    ) -> None:
+        """Monitor new targets/window state immediately after a click, then dwell naturally."""
+        end = time.monotonic() + max(0.0, dwell_seconds)
+        new_targets: list[dict[str, Any]] = []
+        while time.monotonic() < end:
+            if check_cancel:
+                check_cancel()
+            if stay_same_tab:
+                self._ensure_minimized_if_needed()
+                cur_targets = self._list_page_targets()
+                stray = [t for t in cur_targets if t.get("id") not in before_ids]
+                if stray:
+                    self._dwell_and_close_tabs(stray, check_cancel)
+                    before_ids.update(t.get("id") for t in stray)
+            time.sleep(min(0.25, max(0.05, end - time.monotonic())))
+
+        after_targets = self._list_page_targets()
+        new_targets = [t for t in after_targets if t.get("id") not in before_ids]
+        if new_targets:
+            if stay_same_tab:
+                self._ensure_minimized_if_needed()
+            self._dwell_and_close_tabs(new_targets, check_cancel)
+            return
+
+        cur_url = page.get_url()
+        if (cur_url and cur_url != before_url) or (stay_same_tab and not go_back):
+            try:
+                page.wait_dom_ready(timeout=10.0)
+                page.mouse_wheel(
+                    random.randint(260, 880),
+                    random.randint(200, 560),
+                    random.randint(200, 440),
+                )
+                self._sleep_checked(random.uniform(1.0, 2.2), check_cancel)
+            except Exception:
+                pass
+            if go_back and cur_url != before_url:
+                page.evaluate("window.history.back()", timeout=5.0)
+                page.wait_dom_ready(timeout=12.0)
+        if stay_same_tab:
+            stray_end = [t for t in self._list_page_targets() if t.get("id") not in before_ids]
+            if stray_end:
+                self._ensure_minimized_if_needed()
+                self._dwell_and_close_tabs(stray_end, check_cancel)
+
     def _maybe_click_search_result(
         self,
         page: CDPPageClient,
@@ -883,31 +1208,65 @@ class EdgeBrowserSession:
                 const videoPatterns = [
                     'bilibili.com', 'douyin.com', 'v.qq.com', 'youku.com', 'iqiyi.com',
                     'ixigua.com', 'kuaishou.com', 'youtube.com', 'youtu.be', 'tv.cctv.com',
-                    'mgtv.com', 'acfun.cn', 'haokan.baidu.com', '/videos', '/video/', 'video.'
+                    'mgtv.com', 'acfun.cn', 'haokan.baidu.com', '/videos', '/video/', 'video.',
+                    '.pdf', '.zip', '.rar', '.7z', '.exe', '.msi', '.apk', '.dmg'
                 ];
-                const isVideoUrl = (href) => {{
+                const isSkippedUrl = (href) => {{
                     const low = (href || '').toLowerCase();
                     return videoPatterns.some(p => low.includes(p));
                 }};
                 const allLinks = Array.from(document.querySelectorAll('#b_results li.b_algo h2 a'))
                     .filter(a => a.href && a.href.startsWith('http'));
-                const nonVideoLinks = allLinks.filter(a => !isVideoUrl(a.href));
-                const links = nonVideoLinks.length ? nonVideoLinks : ({'[]' if stay_same_tab else 'allLinks'});
+                const safeLinks = allLinks.filter(a => !isSkippedUrl(a.href));
+                const links = safeLinks.length ? safeLinks : ({'[]' if stay_same_tab else 'allLinks'});
                 if (!links.length) return null;
                 const idx = Math.min({pick_idx}, links.length - 1);
                 const el = links[idx];
                 if ({'true' if stay_same_tab else 'false'}) {{
                     el.setAttribute('target', '_self');
+                    el.removeAttribute('download');
                 }}
-                el.scrollIntoView({{block: 'center'}});
+                el.scrollIntoView({{block: 'center', behavior: 'instant'}});
+                return idx + 1;
+            }})()
+            """
+            js_verify_center = f"""
+            (() => {{
+                const videoPatterns = [
+                    'bilibili.com', 'douyin.com', 'v.qq.com', 'youku.com', 'iqiyi.com',
+                    'ixigua.com', 'kuaishou.com', 'youtube.com', 'youtu.be', 'tv.cctv.com',
+                    'mgtv.com', 'acfun.cn', 'haokan.baidu.com', '/videos', '/video/', 'video.',
+                    '.pdf', '.zip', '.rar', '.7z', '.exe', '.msi', '.apk', '.dmg'
+                ];
+                const isSkippedUrl = (href) => {{
+                    const low = (href || '').toLowerCase();
+                    return videoPatterns.some(p => low.includes(p));
+                }};
+                const allLinks = Array.from(document.querySelectorAll('#b_results li.b_algo h2 a'))
+                    .filter(a => a.href && a.href.startsWith('http'));
+                const safeLinks = allLinks.filter(a => !isSkippedUrl(a.href));
+                const links = safeLinks.length ? safeLinks : ({'[]' if stay_same_tab else 'allLinks'});
+                if (!links.length) return null;
+                const idx = Math.min({pick_idx}, links.length - 1);
+                const el = links[idx];
                 const r = el.getBoundingClientRect();
                 if (r.width <= 0 || r.height <= 0) return null;
-                return [idx + 1, r.left + r.width / 2, r.top + r.height / 2];
+                const cx = r.left + r.width / 2;
+                const cy = r.top + r.height / 2;
+                const hit = document.elementFromPoint(cx, cy);
+                if (hit && el !== hit && !el.contains(hit)) {{
+                    const hitAnchor = hit.closest ? hit.closest('a') : null;
+                    if (!hitAnchor || hitAnchor.href !== el.href) return null;
+                }}
+                return [idx + 1, cx, cy];
             }})()
             """
             if stay_same_tab:
                 self._install_same_tab_guard(page)
-            found = page.evaluate(js_locate, timeout=5.0)
+            if page.evaluate(js_locate, timeout=5.0) is None:
+                return
+            self._sleep_checked(0.2, check_cancel)
+            found = page.evaluate(js_verify_center, timeout=5.0)
             if not (isinstance(found, list) and len(found) == 3):
                 return
             shown_idx, cx, cy = int(found[0]), float(found[1]), float(found[2])
@@ -916,27 +1275,15 @@ class EdgeBrowserSession:
 
             self.logger.info("拟人浏览：自然点击第 %d 条搜索结果", shown_idx)
             page.mouse_click(cx, cy)
-            self._sleep_checked(random.uniform(3.5, 6.5), check_cancel)
-
-            after_targets = self._list_page_targets()
-            new_targets = [t for t in after_targets if t.get("id") not in before_ids]
-            if new_targets:
-                if stay_same_tab:
-                    self.apply_window_mode("minimized")
-                self._dwell_and_close_tabs(new_targets, check_cancel)
-            elif page.get_url() != before_url:
-                try:
-                    page.wait_dom_ready(timeout=10.0)
-                    page.mouse_wheel(
-                        random.randint(260, 880),
-                        random.randint(200, 560),
-                        random.randint(220, 460),
-                    )
-                    self._sleep_checked(random.uniform(1.2, 2.5), check_cancel)
-                except Exception:
-                    pass
-                page.evaluate("window.history.back()", timeout=5.0)
-                page.wait_dom_ready(timeout=12.0)
+            self._dwell_after_click_and_guard(
+                page,
+                before_ids,
+                before_url,
+                random.uniform(3.5, 6.5),
+                stay_same_tab,
+                check_cancel,
+                go_back=True,
+            )
         except TaskCancelledError:
             raise
         except Exception as exc:
@@ -950,6 +1297,20 @@ class EdgeBrowserSession:
         for nt in targets:
             ws = nt.get("webSocketDebuggerUrl")
             tid = str(nt.get("id", ""))
+            nt_url = str(nt.get("url", "")).lower()
+            if nt_url.startswith(("edge://", "chrome://", "about:blank")):
+                if tid:
+                    if self._page is not None and not self._page.is_closed:
+                        try:
+                            self._page.send("Target.closeTarget", {"targetId": tid}, timeout=3.0)
+                            continue
+                        except Exception:
+                            pass
+                    try:
+                        http_request("GET", self._cdp_http_url(f"/json/close/{tid}"), timeout=3.0, bypass_proxy=True)
+                    except Exception:
+                        pass
+                continue
             nt_tab: CDPPageClient | None = None
             try:
                 if ws:
@@ -1160,6 +1521,7 @@ class EdgeBrowserSession:
             return [r.left + r.width / 2, r.top + r.height / 2];
         }})()
         """
+        before_url = page.get_url()
         try:
             if stay_same_tab:
                 self._install_same_tab_guard(page)
@@ -1177,27 +1539,15 @@ class EdgeBrowserSession:
             self.logger.debug("点击积分面板卡片失败 (%s): %s", card.offer_id, exc)
             return False
 
-        self._sleep_checked(random.uniform(4.0, 6.5), check_cancel)
-
-        # Close any newly opened tab created by clicking the card (safe cleanup)
-        after_targets = self._list_page_targets()
-        new_targets = [t for t in after_targets if t.get("id") not in before_target_ids]
-        if new_targets:
-            if stay_same_tab:
-                self.apply_window_mode("minimized")
-            self._dwell_and_close_tabs(new_targets, check_cancel)
-        elif stay_same_tab:
-            # Same-tab navigation dwell: scroll slightly like a user viewing the task page
-            try:
-                page.wait_dom_ready(timeout=10.0)
-                page.mouse_wheel(
-                    random.randint(260, 880),
-                    random.randint(200, 560),
-                    random.randint(200, 420),
-                )
-                self._sleep_checked(random.uniform(1.0, 2.0), check_cancel)
-            except Exception:
-                pass
+        self._dwell_after_click_and_guard(
+            page,
+            before_target_ids,
+            before_url,
+            random.uniform(4.0, 6.5),
+            stay_same_tab,
+            check_cancel,
+            go_back=False,
+        )
         return True
 
     def capture_mobile_oauth_code(

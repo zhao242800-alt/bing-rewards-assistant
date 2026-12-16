@@ -268,6 +268,12 @@ pytest tests/test_core.py -v
 
 ## 更新日志
 
+### 2026-12-16
+- **彻底修复后台最小化模式下搜索与点击偶发弹出 Edge 窗口的所有已知路径**：
+  - **拦截网站权限与崩溃恢复弹窗**：启动前自动写入专属 Profile 安全偏好（重置 `exit_type=Normal` 防止崩溃恢复气泡，默认拒绝 `local_network_access`、`notifications`、`popups`、`geolocation` 等权限，彻底消除类似腾讯新闻等站点触发的 `edge://permission-request-dialog/` 权限窗口）；
+  - **启动零闪屏 + Win32 后台守护**：在 `minimized` 模式下增加 `--window-position=-32000,-32000 --start-minimized --disable-notifications --disable-session-crashed-bubble --hide-crash-restore-bubble` 启动参数，并启用低开销 Win32 守护线程监控窗口最小化状态（仅在需要人工登录/OAuth/验证调用 `restore_window()` 时暂停并两步居中恢复到屏幕内）；
+  - **文档级全阶段同页守卫**：通过 `Page.addScriptToEvaluateOnNewDocument` 在页面脚本执行前注入守卫，同时覆盖事件捕获与冒泡阶段、Shadow DOM `composedPath()`、自定义协议拦截（`zhihu://`/`bilibili://` 等）、直接下载后缀过滤、隐藏搜索提交按钮误判修复及点击后即时靶页轮询关闭。
+
 ### 2026-12-15
 - **新增首次使用专属 15 分钟详细运行诊断日志（`logs/first_run_diag.log`）**：
   - 仅在首次打开软件（`logs/first_run_diag.log` 尚不存在）时自动开启一次，记录打开后 **15 分钟内全部 `DEBUG` + `INFO` 运行细节**（含系统环境快照、托盘图标注册结果、Edge 启动参数、自动刷新积分与脱敏后的 OAuth 页面跳转轨迹），后续正常启动不再重复写入，保持轻量；如需再次排查问题，删除该文件或带 `--diag` 启动即可重新记录一次；

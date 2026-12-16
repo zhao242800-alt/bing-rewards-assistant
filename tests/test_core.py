@@ -959,4 +959,47 @@ def test_open_new_tab_uses_background_create_target_when_minimized(monkeypatch) 
     assert sent_cmds[1] == ("Target.closeTarget", {"targetId": "bg_tid_1"})
 
 
+def test_minimized_profile_preferences_and_launch_guards(tmp_path: Path) -> None:
+    import json
+    from src.pc_search import _MINIMIZED_SAME_TAB_GUARD_JS, _prepare_profile_preferences
+
+    default_dir = tmp_path / "Default"
+    default_dir.mkdir(parents=True)
+    pref_path = default_dir / "Preferences"
+    pref_path.write_text(
+        json.dumps(
+            {
+                "profile": {"exit_type": "Crashed", "name": "Person 1"},
+                "custom_keep": {"token": "ok"},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    _prepare_profile_preferences(tmp_path)
+    updated = json.loads(pref_path.read_text(encoding="utf-8"))
+    assert updated["custom_keep"] == {"token": "ok"}
+    assert updated["profile"]["name"] == "Person 1"
+    assert updated["profile"]["exit_type"] == "Normal"
+    assert updated["profile"]["exited_cleanly"] is True
+    assert updated["profile"]["default_content_setting_values"]["notifications"] == 2
+    assert updated["profile"]["default_content_setting_values"]["popups"] == 2
+    assert updated["profile"]["default_content_setting_values"]["geolocation"] == 2
+    assert updated["profile"]["default_content_setting_values"]["local_network_access"] == 2
+    assert updated["browser"]["check_default_browser"] is False
+
+    args = build_edge_launch_args(bypass_proxy=True, window_mode="minimized")
+    assert "--window-position=-32000,-32000" in args
+    assert "--start-minimized" in args
+    assert "--disable-notifications" in args
+    assert "--disable-session-crashed-bubble" in args
+    assert "--hide-crash-restore-bubble" in args
+
+    assert "capture: false" in _MINIMIZED_SAME_TAB_GUARD_JS
+    assert "Notification.requestPermission" in _MINIMIZED_SAME_TAB_GUARD_JS
+    assert "composedPath" in _MINIMIZED_SAME_TAB_GUARD_JS
+    assert "__brAllowPopups" in _MINIMIZED_SAME_TAB_GUARD_JS
+
+
+
 

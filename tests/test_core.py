@@ -1001,5 +1001,123 @@ def test_minimized_profile_preferences_and_launch_guards(tmp_path: Path) -> None
     assert "__brAllowPopups" in _MINIMIZED_SAME_TAB_GUARD_JS
 
 
+def test_http_request_retries_transient_timeout(monkeypatch) -> None:
+    import urllib.request
+    from src.http_client import http_request
+
+    attempts = {"count": 0}
+
+    class FakeResp:
+        status = 200
+        headers = {"Content-Type": "application/json"}
+
+        def read(self) -> bytes:
+            return b'{"ok": true}'
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+    class FakeOpener:
+        def open(self, _req, timeout=15.0):
+            attempts["count"] += 1
+            if attempts["count"] < 2:
+                raise TimeoutError("The read operation timed out")
+            return FakeResp()
+
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *_a: FakeOpener())
+    resp = http_request("GET", "https://example.com/test", retries=2, retry_delay=0.0)
+    assert attempts["count"] == 2
+    assert resp.status_code == 200
+    assert resp.json() == {"ok": True}
+
+
+def test_orchestrator_survives_mobile_read_timeouts(tmp_path: Path, monkeypatch) -> None:
+    from src.mobile_rewards import MobileProgress
+    from src.orchestrator import RewardsOrchestrator
+    import src.orchestrator as orch_mod
+    from src.pc_search import PcPointsProgress
+
+    store = StateStore(tmp_path / "timeout_orch.db")
+    tok = TokenStore(tmp_path / "tok.bin")
+    cfg = AppConfig(
+        enable_pc_search=True,
+        enable_daily_set=False,
+        enable_more_activities=False,
+        enable_mobile_checkin=False,
+        enable_mobile_read=True,
+        pc_target_points_override=3,
+        mobile_read_target_count=2,
+        read_delay_min_sec=1,
+        read_delay_max_sec=1,
+    )
+
+    pc_ran = {"done": False}
+
+    class TimeoutMobileClient:
+        def __init__(self, *_a, **_kw) -> None:
+            pass
+
+        def has_token(self) -> bool:
+            return True
+
+        def get_progress(self) -> MobileProgress:
+            return MobileProgress(
+                balance=5000,
+                country="CN",
+                checkin_done=True,
+                read_points=0,
+                read_max_points=6,
+                read_points_per_article=3,
+                read_offer_id="ENUS_readarticle3_30points",
+            )
+
+        def perform_single_read(self, offer_id: str = "", country: str = "CN"):
+            raise TimeoutError("The read operation timed out")
+
+    class FakeBrowser:
+        def __init__(self, *_a, **_kw) -> None:
+            pass
+
+        def start(self):
+            return None
+
+        def ensure_bing_logged_in(self) -> None:
+            return None
+
+        def fetch_pc_points_progress(self) -> PcPointsProgress:
+            return PcPointsProgress(current_points=3, max_points=60, verified_from_api=True)
+
+        def perform_human_search(self, query: str, **_kw) -> None:
+            pc_ran["done"] = True
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(orch_mod, "MobileRewardsClient", TimeoutMobileClient)
+    monkeypatch.setattr(orch_mod, "EdgeBrowserSession", FakeBrowser)
+
+    statuses: list[str] = []
+    orch = RewardsOrchestrator(
+        get_config=lambda: cfg,
+        state_store=store,
+        token_store=tok,
+        logger=logging.getLogger("test_timeout_orch"),
+        on_snapshot=lambda s: statuses.append(s.status),
+        on_notify=lambda _t, _m: None,
+    )
+    monkeypatch.setattr(orch, "_interruptible_sleep", lambda *_a, **_kw: None)
+
+    orch._run_safe()
+
+    # Should NOT abort with ERROR; skips remaining reads after 3 consecutive timeouts and finishes PC phase
+    assert "ERROR" not in statuses
+    assert statuses[-1] == "IDLE"
+    assert store.get_daily_state().pc_points == 3
+
+
+
 
 

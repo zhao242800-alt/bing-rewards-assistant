@@ -368,8 +368,10 @@ class MobileRewardsClient:
             headers=kwargs.get("headers"),
             data=kwargs.get("data"),
             json_body=json_body,
-            timeout=kwargs.get("timeout", 15.0),
+            timeout=kwargs.get("timeout", 25.0),
             bypass_proxy=self.bypass_proxy,
+            retries=kwargs.get("retries", 2),
+            retry_delay=kwargs.get("retry_delay", 2.0),
         )
 
     def has_token(self) -> bool:
@@ -507,6 +509,7 @@ class MobileRewardsClient:
             DAPI_ACTIVITIES_URL,
             json=payload,
             headers=self._dapi_headers(access_token, country=country, extra_headers=extra_headers),
+            retries=1,
         )
         if resp.status_code in (401, 403):
             token = self.token_store.load()
@@ -519,6 +522,7 @@ class MobileRewardsClient:
                     headers=self._dapi_headers(
                         refreshed.access_token, country=country, extra_headers=extra_headers
                     ),
+                    retries=1,
                 )
         if resp.status_code in (401, 403):
             raise OAuthRequiredError(error_msg)

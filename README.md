@@ -268,6 +268,12 @@ pytest tests/test_core.py -v
 
 ## 更新日志
 
+### 2026-12-18
+- **修复移动端接口网络超时导致每日任务直接中断的问题**：
+  - 为 [http_client.py](src/http_client.py) 增加瞬态网络错误（`TimeoutError` / `URLError` / `HTTPException`）自动重试机制；
+  - 将 [mobile_rewards.py](src/mobile_rewards.py) 请求超时放宽至 `25s` 并默认开启自动重连重试（查询与令牌刷新最多重试 `2` 次，活动提交保留幂等 `id` 重试 `1` 次）；
+  - 为 [orchestrator.py](src/orchestrator.py) 的移动端进度查询、每日签到与文章阅读循环增加超时容错：单篇阅读超时后会自动等待并复查服务端进度，连续 `3` 次超时后优雅跳过剩余移动端阅读并继续执行每日任务与 PC 搜索，避免因单次网络抖动导致全天任务报错中断。
+
 ### 2026-12-16
 - **彻底修复后台最小化模式下搜索与点击偶发弹出 Edge 窗口的所有已知路径**：
   - **拦截网站权限与崩溃恢复弹窗**：启动前自动写入专属 Profile 安全偏好（重置 `exit_type=Normal` 防止崩溃恢复气泡，默认拒绝 `local_network_access`、`notifications`、`popups`、`geolocation` 等权限，彻底消除类似腾讯新闻等站点触发的 `edge://permission-request-dialog/` 权限窗口）；

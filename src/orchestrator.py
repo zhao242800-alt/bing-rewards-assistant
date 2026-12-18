@@ -17,6 +17,7 @@ from .exceptions import (
     OAuthRequiredError,
     TaskCancelledError,
 )
+from .http_client import TRANSIENT_HTTP_EXCEPTIONS
 from .mobile_rewards import MobileRewardsClient
 from .pc_search import EdgeBrowserSession, PcPointsProgress
 from .query_provider import QueryProvider
@@ -526,7 +527,14 @@ class RewardsOrchestrator:
                 return [], [], False
             try:
                 self._emit_snapshot(status="RUNNING", status_detail="正在查询实时积分与每日任务状态...")
-                prog = client.get_progress()
+                try:
+                    prog = client.get_progress()
+                except TRANSIENT_HTTP_EXCEPTIONS as exc:
+                    self.logger.warning(
+                        "移动端进度查询网络超时或波动 (%s)，先跳过移动端阶段，继续执行后续 PC/卡片任务。",
+                        exc,
+                    )
+                    return [], [], False
                 daily.mobile_checkin_done = prog.checkin_done
                 daily.mobile_read_count = prog.read_count
                 daily.mobile_read_points = prog.read_points
@@ -574,7 +582,11 @@ class RewardsOrchestrator:
                     else:
                         self._emit_snapshot(status="RUNNING", status_detail="正在执行移动端每日签到...")
                         before_balance = prog.balance
-                        ok, pts = client.perform_daily_checkin(country=prog.country)
+                        try:
+                            ok, pts = client.perform_daily_checkin(country=prog.country)
+                        except TRANSIENT_HTTP_EXCEPTIONS as exc:
+                            ok, pts = False, 0
+                            self.logger.warning("移动端每日签到请求网络超时 (%s)，继续执行后续任务。", exc)
                         verified_done = False
                         verified_pts = pts
                         verified_streak = prog.checkin_streak
@@ -648,6 +660,7 @@ class RewardsOrchestrator:
                             prog.read_offer_id,
                         )
                         stagnant_reads = 0
+                        network_errors = 0
                         while (
                             daily.mobile_read_count < target_reads
                             and daily.mobile_read_points < daily.mobile_read_max_points
@@ -658,10 +671,44 @@ class RewardsOrchestrator:
                                 status="RUNNING",
                                 status_detail=f"正在模拟移动端阅读第 {next_idx}/{target_reads} 篇...",
                             )
-                            ok, pts = client.perform_single_read(
-                                offer_id=prog.read_offer_id,
-                                country=prog.country,
-                            )
+                            try:
+                                ok, pts = client.perform_single_read(
+                                    offer_id=prog.read_offer_id,
+                                    country=prog.country,
+                                )
+                                network_errors = 0
+                            except TRANSIENT_HTTP_EXCEPTIONS as exc:
+                                network_errors += 1
+                                self.logger.warning(
+                                    "移动端第 %d 篇阅读请求网络超时 (%s)，等待后复查服务端进度 (%d/3)...",
+                                    next_idx,
+                                    exc,
+                                    network_errors,
+                                )
+                                self._interruptible_sleep(4.0)
+                                try:
+                                    fresh = client.get_progress()
+                                    if fresh.read_points > daily.mobile_read_points:
+                                        network_errors = 0
+                                        daily.mobile_read_points = fresh.read_points
+                                        daily.mobile_read_count = fresh.read_count
+                                        self.state_store.save_daily_state(daily)
+                                        self._emit_snapshot(
+                                            mobile_read_count=daily.mobile_read_count,
+                                            mobile_read_max_count=target_reads,
+                                            mobile_read_points=daily.mobile_read_points,
+                                            mobile_read_max_points=daily.mobile_read_max_points,
+                                        )
+                                except Exception:
+                                    pass
+                                if network_errors >= 3:
+                                    self.logger.warning(
+                                        "移动端阅读连续 3 次网络超时，先保留当前进度 (%d/%d分) 并继续执行后续 PC/卡片任务。",
+                                        daily.mobile_read_points,
+                                        daily.mobile_read_max_points,
+                                    )
+                                    break
+                                continue
                             if ok and pts > 0:
                                 stagnant_reads = 0
                                 daily.mobile_read_points = min(

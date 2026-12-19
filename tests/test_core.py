@@ -298,6 +298,7 @@ def test_orchestrator_adaptive_cooldown_and_completion(tmp_path: Path, monkeypat
     cfg = AppConfig(
         enable_pc_search=True,
         enable_daily_set=False,
+        enable_desktop_rewards=False,
         enable_mobile_checkin=False,
         enable_mobile_read=False,
         pc_target_points_override=6,
@@ -389,6 +390,7 @@ def test_orchestrator_mobile_checkin_and_reads(tmp_path: Path, monkeypatch) -> N
     cfg = AppConfig(
         enable_pc_search=False,
         enable_daily_set=False,
+        enable_desktop_rewards=False,
         enable_mobile_checkin=True,
         enable_mobile_read=True,
         mobile_read_target_count=3,
@@ -595,6 +597,7 @@ def test_bing_search_url_guard_and_zero_point_checkin_verification(tmp_path: Pat
     cfg = AppConfig(
         enable_pc_search=False,
         enable_daily_set=False,
+        enable_desktop_rewards=False,
         enable_mobile_checkin=True,
         enable_mobile_read=False,
     )
@@ -1046,6 +1049,7 @@ def test_orchestrator_survives_mobile_read_timeouts(tmp_path: Path, monkeypatch)
         enable_pc_search=True,
         enable_daily_set=False,
         enable_more_activities=False,
+        enable_desktop_rewards=False,
         enable_mobile_checkin=False,
         enable_mobile_read=True,
         pc_target_points_override=3,
@@ -1116,6 +1120,123 @@ def test_orchestrator_survives_mobile_read_timeouts(tmp_path: Path, monkeypatch)
     assert "ERROR" not in statuses
     assert statuses[-1] == "IDLE"
     assert store.get_daily_state().pc_points == 3
+
+
+def test_desktop_rewards_app_attribution_and_orchestrator_step(tmp_path: Path, monkeypatch) -> None:
+    from src.orchestrator import RewardsOrchestrator
+    import src.orchestrator as orch_mod
+    from src.pc_search import (
+        BING_CN_URL,
+        DESKTOP_APP_SOURCE_HEADER,
+        DESKTOP_APP_UA_SUFFIX,
+        EdgeBrowserSession,
+        REWARDS_EARN_URL,
+    )
+
+    sent: list[tuple[str, dict]] = []
+    navigated: list[str] = []
+
+    class FakePage:
+        is_closed = False
+        target_id = "main_tid"
+
+        def evaluate(self, expr: str, timeout: float = 5.0):
+            if "navigator.userAgent" in expr:
+                return "Mozilla/5.0 Edg/131.0.0.0"
+            if "/earn/quest/" in expr:
+                return {
+                    "quests": [{"href": "https://rewards.bing.com/earn/quest/test_q", "title": "桌面每周"}],
+                    "earnCards": [{"href": "https://www.bing.com/search?q=art&form=ML2W4J", "title": "塞尚的艺术 15"}],
+                }
+            if "奖励应用专属" in expr:
+                return [{"title": "测试子项", "href": "https://www.bing.com/search?q=sub", "ctext": "10 分"}]
+            return True
+
+        def send(self, method: str, params=None, timeout: float = 5.0):
+            sent.append((method, params or {}))
+            return {}
+
+        def navigate(self, url: str, wait_ready_timeout: float = 20.0):
+            navigated.append(url)
+
+        def get_url(self) -> str:
+            return navigated[-1] if navigated else REWARDS_EARN_URL
+
+        def mouse_click(self, _x: float, _y: float):
+            return None
+
+    sess = EdgeBrowserSession(AppConfig(edge_window_mode="normal"), logging.getLogger("test_desk"))
+    sess._page = FakePage()
+    monkeypatch.setattr(sess, "_sleep_checked", lambda *_a, **_kw: None)
+    monkeypatch.setattr(sess, "check_page_health", lambda *_a, **_kw: None)
+    monkeypatch.setattr(sess, "_list_page_targets", lambda: [{"id": "main_tid"}])
+    monkeypatch.setattr(sess, "_dwell_after_click_and_guard", lambda *_a, **_kw: None)
+
+    # First call uses fake page.evaluate returning list[pos] when locating/centering
+    monkeypatch.setattr(
+        sess,
+        "_click_located_control_and_dwell",
+        lambda *_a, **_kw: True,
+    )
+    count = sess.complete_desktop_rewards_tasks()
+    assert count == 2
+    assert any(
+        m == "Emulation.setUserAgentOverride" and DESKTOP_APP_UA_SUFFIX in p.get("userAgent", "")
+        for m, p in sent
+    )
+    assert (
+        "Network.setExtraHTTPHeaders",
+        {"headers": {"X-Rewards-Source": DESKTOP_APP_SOURCE_HEADER}},
+    ) in sent
+    # Must clean up UA, extra header, and return to cn.bing.com in finally
+    assert ("Emulation.setUserAgentOverride", {"userAgent": "Mozilla/5.0 Edg/131.0.0.0"}) in sent
+    assert ("Network.setExtraHTTPHeaders", {"headers": {}}) in sent
+    assert navigated[-1] == BING_CN_URL
+
+    # Orchestrator marks desktop_rewards_done in StateStore cleanly
+    store = StateStore(tmp_path / "desk_orch.db")
+    tok = TokenStore(tmp_path / "tok.bin")
+    cfg = AppConfig(
+        enable_pc_search=False,
+        enable_daily_set=False,
+        enable_more_activities=False,
+        enable_desktop_rewards=True,
+        enable_mobile_checkin=False,
+        enable_mobile_read=False,
+    )
+    desk_calls = {"n": 0}
+
+    class FakeDesktopBrowser:
+        def __init__(self, *_a, **_kw) -> None:
+            pass
+
+        def start(self):
+            return None
+
+        def ensure_bing_logged_in(self) -> None:
+            return None
+
+        def complete_desktop_rewards_tasks(self, **_kw) -> int:
+            desk_calls["n"] += 1
+            return 1
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(orch_mod, "EdgeBrowserSession", FakeDesktopBrowser)
+    orch = RewardsOrchestrator(
+        get_config=lambda: cfg,
+        state_store=store,
+        token_store=tok,
+        logger=logging.getLogger("test_desk_orch"),
+        on_snapshot=lambda _s: None,
+        on_notify=lambda _t, _m: None,
+    )
+    orch._run_safe()
+    assert desk_calls["n"] == 1
+    assert store.get_daily_state().desktop_rewards_done is True
+    assert store.get_daily_state().completed is True
+
 
 
 

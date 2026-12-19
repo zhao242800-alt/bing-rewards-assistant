@@ -35,6 +35,7 @@ class DailyState:
     more_act_total: int = 0
     more_act_points: int = 0
     more_act_max_points: int = 0
+    desktop_rewards_done: bool = False
     cooldown_until: float = 0.0
     scheduled_time: str = ""  # HH:MM chosen randomly for today
     schedule_triggered: bool = False
@@ -91,6 +92,7 @@ class StateStore:
                     more_act_total INTEGER NOT NULL DEFAULT 0,
                     more_act_points INTEGER NOT NULL DEFAULT 0,
                     more_act_max_points INTEGER NOT NULL DEFAULT 0,
+                    desktop_rewards_done INTEGER NOT NULL DEFAULT 0,
                     cooldown_until REAL NOT NULL DEFAULT 0.0,
                     scheduled_time TEXT NOT NULL DEFAULT '',
                     schedule_triggered INTEGER NOT NULL DEFAULT 0,
@@ -112,6 +114,7 @@ class StateStore:
                 ("more_act_total", "INTEGER NOT NULL DEFAULT 0"),
                 ("more_act_points", "INTEGER NOT NULL DEFAULT 0"),
                 ("more_act_max_points", "INTEGER NOT NULL DEFAULT 0"),
+                ("desktop_rewards_done", "INTEGER NOT NULL DEFAULT 0"),
             ]
             for col_name, col_def in migrations:
                 if col_name not in existing_cols:
@@ -178,6 +181,7 @@ class StateStore:
                 more_act_total=int(row["more_act_total"]),
                 more_act_points=int(row["more_act_points"]),
                 more_act_max_points=int(row["more_act_max_points"]),
+                desktop_rewards_done=bool(row["desktop_rewards_done"]),
                 cooldown_until=float(row["cooldown_until"]),
                 scheduled_time=str(row["scheduled_time"]),
                 schedule_triggered=bool(row["schedule_triggered"]),
@@ -199,8 +203,8 @@ class StateStore:
                 mobile_checkin_done, mobile_read_count, mobile_read_points, mobile_read_max_points,
                 daily_set_done, daily_set_total, daily_set_points, daily_set_max_points,
                 more_act_done, more_act_total, more_act_points, more_act_max_points,
-                cooldown_until, scheduled_time, schedule_triggered, completed, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                desktop_rewards_done, cooldown_until, scheduled_time, schedule_triggered, completed, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(day) DO UPDATE SET
                 pc_points = excluded.pc_points,
                 pc_max_points = excluded.pc_max_points,
@@ -218,6 +222,7 @@ class StateStore:
                 more_act_total = excluded.more_act_total,
                 more_act_points = excluded.more_act_points,
                 more_act_max_points = excluded.more_act_max_points,
+                desktop_rewards_done = excluded.desktop_rewards_done,
                 cooldown_until = excluded.cooldown_until,
                 scheduled_time = excluded.scheduled_time,
                 schedule_triggered = excluded.schedule_triggered,
@@ -242,6 +247,7 @@ class StateStore:
                 state.more_act_total,
                 state.more_act_points,
                 state.more_act_max_points,
+                int(state.desktop_rewards_done),
                 state.cooldown_until,
                 state.scheduled_time,
                 int(state.schedule_triggered),
@@ -282,6 +288,7 @@ class StateStore:
                     more_act_total=int(row["more_act_total"]),
                     more_act_points=int(row["more_act_points"]),
                     more_act_max_points=int(row["more_act_max_points"]),
+                    desktop_rewards_done=bool(row["desktop_rewards_done"]),
                     cooldown_until=float(row["cooldown_until"]),
                     scheduled_time=str(row["scheduled_time"]),
                     schedule_triggered=bool(row["schedule_triggered"]),

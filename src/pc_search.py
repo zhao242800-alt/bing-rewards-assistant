@@ -38,7 +38,10 @@ from .paths import EDGE_PROFILE_DIR, ensure_directories
 BING_CN_URL = "https://cn.bing.com/"
 REWARDS_USERINFO_URL = "https://rewards.bing.com/api/getuserinfo?type=1"
 REWARDS_DASHBOARD_URL = "https://rewards.bing.com/"
+REWARDS_EARN_URL = "https://rewards.bing.com/earn"
 REWARDS_FLYOUT_URL = "https://cn.bing.com/rewards/panelflyout?channel=bingflyout&partnerId=BingRewards"
+DESKTOP_APP_UA_SUFFIX = "MSRewards/Desktop/1.25.0"
+DESKTOP_APP_SOURCE_HEADER = "msrewards-desktop"
 
 
 def mask_oauth_url(url: str) -> str:
@@ -154,7 +157,7 @@ _MINIMIZED_SAME_TAB_GUARD_JS = """
     const stripTargets = () => {
         if (window.__brAllowPopups) return;
         document.querySelectorAll('base[target], form[target]').forEach(el => el.setAttribute('target', '_self'));
-        document.querySelectorAll('a[target], area[target]').forEach(el => {
+        document.querySelectorAll('a[target], area[target], [role="link"][target]').forEach(el => {
             el.setAttribute('target', '_self');
             el.removeAttribute('rel');
         });
@@ -166,11 +169,13 @@ _MINIMIZED_SAME_TAB_GUARD_JS = """
         const findAnchor = (ev) => {
             const path = ev.composedPath ? ev.composedPath() : [ev.target];
             for (const node of path) {
-                if (node && node.tagName && (node.tagName === 'A' || node.tagName === 'AREA')) {
+                if (!node) continue;
+                if (node.tagName === 'A' || node.tagName === 'AREA') return node;
+                if (node.getAttribute && node.getAttribute('role') === 'link' && node.getAttribute('href')) {
                     return node;
                 }
             }
-            return ev.target && ev.target.closest ? ev.target.closest('a, area') : null;
+            return ev.target && ev.target.closest ? ev.target.closest('a, area, [role="link"][href]') : null;
         };
         const forceSelf = (ev) => {
             if (window.__brAllowPopups) return;
@@ -1549,6 +1554,364 @@ class EdgeBrowserSession:
             go_back=False,
         )
         return True
+
+    def complete_desktop_rewards_tasks(
+        self,
+        check_cancel: Callable[[], None] | None = None,
+    ) -> int:
+        """Complete Microsoft Rewards Desktop App weekly quests and /earn daily cards."""
+        page = self.page
+        if check_cancel:
+            check_cancel()
+        self._ensure_minimized_if_needed()
+
+        orig_ua = ""
+        try:
+            orig_ua = str(page.evaluate("navigator.userAgent", timeout=5.0) or "")
+        except Exception:
+            orig_ua = ""
+
+        attempted = 0
+        try:
+            if orig_ua and DESKTOP_APP_UA_SUFFIX not in orig_ua:
+                try:
+                    page.send(
+                        "Emulation.setUserAgentOverride",
+                        {"userAgent": f"{orig_ua} {DESKTOP_APP_UA_SUFFIX}"},
+                        timeout=5.0,
+                    )
+                except Exception as exc:
+                    self.logger.debug("设置桌面端 Rewards User-Agent 失败: %s", exc)
+            try:
+                page.send(
+                    "Network.setExtraHTTPHeaders",
+                    {"headers": {"X-Rewards-Source": DESKTOP_APP_SOURCE_HEADER}},
+                    timeout=5.0,
+                )
+            except Exception as exc:
+                self.logger.debug("设置 X-Rewards-Source 请求头失败: %s", exc)
+
+            page.navigate(REWARDS_EARN_URL, wait_ready_timeout=25.0)
+            self._sleep_checked(random.uniform(2.5, 3.8), check_cancel)
+            self.check_page_health(page)
+
+            quests, earn_cards = self._discover_desktop_earn_items(page)
+            if quests:
+                self.logger.info("检测到 %d 个未完成的电脑端 Rewards 系列任务，开始逐项检查...", len(quests))
+            for q in quests:
+                if check_cancel:
+                    check_cancel()
+                attempted += self._complete_desktop_quest_page(page, q, check_cancel)
+
+            if earn_cards:
+                if quests:
+                    page.navigate(REWARDS_EARN_URL, wait_ready_timeout=25.0)
+                    self._sleep_checked(random.uniform(2.0, 3.0), check_cancel)
+                self.logger.info("检测到 %d 项桌面端积分赚取页未完成活动卡片，开始执行...", len(earn_cards))
+                attempted += self._complete_desktop_earn_cards(page, earn_cards, check_cancel)
+        finally:
+            try:
+                if not page.is_closed:
+                    if orig_ua:
+                        try:
+                            page.send("Emulation.setUserAgentOverride", {"userAgent": orig_ua}, timeout=4.0)
+                        except Exception:
+                            pass
+                    try:
+                        page.send("Network.setExtraHTTPHeaders", {"headers": {}}, timeout=4.0)
+                    except Exception:
+                        pass
+                    page.navigate(BING_CN_URL, wait_ready_timeout=20.0)
+            except Exception:
+                pass
+        return attempted
+
+    @staticmethod
+    def _discover_desktop_earn_items(page: CDPPageClient) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+        js = r"""
+        (() => {
+            const quests = [];
+            const seenQuests = new Set();
+            for (const a of document.querySelectorAll('a[href*="/earn/quest/"]')) {
+                const href = a.href || '';
+                if (!href || seenQuests.has(href)) continue;
+                seenQuests.add(href);
+                const text = (a.innerText || '').replace(/\s+/g, ' ').trim();
+                const m = text.match(/(\d+)\s*\/\s*(\d+)/);
+                if (m && Number(m[2]) > 0 && Number(m[1]) >= Number(m[2])) {
+                    continue;
+                }
+                quests.push({href, title: text.slice(0, 80)});
+            }
+
+            const earnCards = [];
+            const seenCards = new Set();
+            const isBadHref = (low) => {
+                if (!low || low.includes('rnoreward=1')) return true;
+                return [
+                    '/apps/wallpaper', 'rwgbopen=1', 'account/general',
+                    '/earn/quest/', 'referandearn', '/redeem', 'microsoftstore',
+                    'xbox.com', 'go.microsoft.com'
+                ].some(p => low.includes(p));
+            };
+            for (const a of document.querySelectorAll('a[href], [role="link"][href]')) {
+                const href = a.getAttribute('href') || a.href || '';
+                const absHref = a.href || href;
+                const low = (absHref || '').toLowerCase();
+                if (!low.startsWith('https://www.bing.com/') && !low.startsWith('https://cn.bing.com/')) {
+                    continue;
+                }
+                if (isBadHref(low)) continue;
+                if (a.getAttribute('aria-disabled') === 'true' || a.getAttribute('data-disabled') === 'true') {
+                    continue;
+                }
+                const text = (a.innerText || '').replace(/\s+/g, ' ').trim();
+                if (!text || text.includes('已完成')) continue;
+                if (a.querySelector('[class*="Success"]')) continue;
+                const hasPointNum = /(?:^|\s)\d{1,3}(?:\s*分)?(?:\s|$)/.test(text);
+                if (!hasPointNum) continue;
+                const key = text.slice(0, 40) + '|' + absHref.slice(0, 120);
+                if (seenCards.has(key)) continue;
+                seenCards.add(key);
+                earnCards.push({href: absHref, title: text.slice(0, 80)});
+            }
+            return {quests, earnCards};
+        })()
+        """
+        try:
+            res = page.evaluate(js, timeout=8.0)
+            if isinstance(res, dict):
+                return list(res.get("quests") or []), list(res.get("earnCards") or [])
+        except Exception:
+            pass
+        return [], []
+
+    def _complete_desktop_quest_page(
+        self,
+        page: CDPPageClient,
+        quest: dict[str, str],
+        check_cancel: Callable[[], None] | None,
+    ) -> int:
+        qurl = quest.get("href", "")
+        if not qurl:
+            return 0
+        self.logger.info("打开电脑端系列任务页：%s", quest.get("title", qurl))
+        page.navigate(qurl, wait_ready_timeout=25.0)
+        self._sleep_checked(random.uniform(2.5, 3.5), check_cancel)
+
+        js_list_actions = r"""
+        (() => {
+            const out = [];
+            const seen = new Set();
+            for (const h of document.querySelectorAll('h3')) {
+                const title = (h.innerText || '').trim();
+                const row = h.closest('div.flex.flex-row') || h.parentElement?.parentElement;
+                if (!row) continue;
+                if (row.querySelector('[class*="Success"]')) continue;
+                const rowText = (row.innerText || '').replace(/\s+/g, ' ').trim();
+                if (!rowText || rowText.includes('已完成')) continue;
+                if (rowText.includes('奖励应用专属') || rowText.includes('奖励应用专享')) continue;
+                const ctrl = row.querySelector('[role="link"][href], a[href], button');
+                if (!ctrl) continue;
+                if (
+                    ctrl.disabled
+                    || ctrl.getAttribute('aria-disabled') === 'true'
+                    || ctrl.getAttribute('data-disabled') === 'true'
+                ) {
+                    continue;
+                }
+                const href = ctrl.getAttribute('href') || ctrl.href || '';
+                if (href.toLowerCase().includes('rnoreward=1')) continue;
+                const ctext = (ctrl.innerText || '').trim();
+                if (!(/\d+/.test(ctext) || href.includes('bing.com/'))) continue;
+                const key = title + '|' + href;
+                if (seen.has(key)) continue;
+                seen.add(key);
+                out.push({title, href, ctext});
+            }
+            return out;
+        })()
+        """
+        try:
+            actions = page.evaluate(js_list_actions, timeout=8.0) or []
+        except Exception:
+            actions = []
+        if not isinstance(actions, list) or not actions:
+            return 0
+
+        attempted = 0
+        stay_same_tab = self.config.edge_window_mode == "minimized"
+        for item in actions:
+            if check_cancel:
+                check_cancel()
+            title = str(item.get("title", "") or "")
+            href = str(item.get("href", "") or "")
+            if not title:
+                continue
+            self.logger.info("执行电脑端系列任务子项：%s", title)
+            js_locate = f"""
+            (() => {{
+                const targetTitle = {json.dumps(title)};
+                for (const h of document.querySelectorAll('h3')) {{
+                    if ((h.innerText || '').trim() !== targetTitle) continue;
+                    const row = h.closest('div.flex.flex-row') || h.parentElement?.parentElement;
+                    const ctrl = row && row.querySelector('[role="link"][href], a[href], button');
+                    if (!ctrl) continue;
+                    if (ctrl.getAttribute('aria-disabled') === 'true' || ctrl.getAttribute('data-disabled') === 'true') {{
+                        return null;
+                    }}
+                    if ({'true' if stay_same_tab else 'false'}) {{
+                        ctrl.setAttribute('target', '_self');
+                    }}
+                    ctrl.scrollIntoView({{block: 'center', behavior: 'instant'}});
+                    return true;
+                }}
+                return null;
+            }})()
+            """
+            js_center = f"""
+            (() => {{
+                const targetTitle = {json.dumps(title)};
+                for (const h of document.querySelectorAll('h3')) {{
+                    if ((h.innerText || '').trim() !== targetTitle) continue;
+                    const row = h.closest('div.flex.flex-row') || h.parentElement?.parentElement;
+                    const ctrl = row && row.querySelector('[role="link"][href], a[href], button');
+                    if (!ctrl) continue;
+                    const r = ctrl.getBoundingClientRect();
+                    if (r.width <= 0 || r.height <= 0) continue;
+                    return [r.left + r.width / 2, r.top + r.height / 2];
+                }}
+                return null;
+            }})()
+            """
+            if self._click_located_control_and_dwell(
+                page,
+                js_locate,
+                js_center,
+                fallback_url=href,
+                stay_same_tab=stay_same_tab,
+                check_cancel=check_cancel,
+            ):
+                attempted += 1
+            if not page.get_url().startswith(qurl):
+                try:
+                    page.navigate(qurl, wait_ready_timeout=25.0)
+                    self._sleep_checked(random.uniform(2.0, 3.0), check_cancel)
+                except Exception:
+                    break
+        return attempted
+
+    def _complete_desktop_earn_cards(
+        self,
+        page: CDPPageClient,
+        cards: list[dict[str, str]],
+        check_cancel: Callable[[], None] | None,
+    ) -> int:
+        attempted = 0
+        stay_same_tab = self.config.edge_window_mode == "minimized"
+        for idx, card in enumerate(cards, start=1):
+            if check_cancel:
+                check_cancel()
+            title = str(card.get("title", "") or "")
+            href = str(card.get("href", "") or "")
+            self.logger.info("执行桌面端积分卡片 %d/%d：%s", idx, len(cards), title or href[:60])
+            js_locate = f"""
+            (() => {{
+                const targetHref = {json.dumps(href)};
+                for (const a of document.querySelectorAll('a[href], [role="link"][href]')) {{
+                    const h = a.href || a.getAttribute('href') || '';
+                    if (h !== targetHref) continue;
+                    if ({'true' if stay_same_tab else 'false'}) {{
+                        a.setAttribute('target', '_self');
+                    }}
+                    a.scrollIntoView({{block: 'center', behavior: 'instant'}});
+                    return true;
+                }}
+                return null;
+            }})()
+            """
+            js_center = f"""
+            (() => {{
+                const targetHref = {json.dumps(href)};
+                for (const a of document.querySelectorAll('a[href], [role="link"][href]')) {{
+                    const h = a.href || a.getAttribute('href') || '';
+                    if (h !== targetHref) continue;
+                    const r = a.getBoundingClientRect();
+                    if (r.width <= 0 || r.height <= 0) continue;
+                    return [r.left + r.width / 2, r.top + r.height / 2];
+                }}
+                return null;
+            }})()
+            """
+            if self._click_located_control_and_dwell(
+                page,
+                js_locate,
+                js_center,
+                fallback_url=href,
+                stay_same_tab=stay_same_tab,
+                check_cancel=check_cancel,
+            ):
+                attempted += 1
+            if idx < len(cards):
+                try:
+                    page.navigate(REWARDS_EARN_URL, wait_ready_timeout=25.0)
+                    self._sleep_checked(random.uniform(2.0, 3.0), check_cancel)
+                except Exception:
+                    break
+        return attempted
+
+    def _click_located_control_and_dwell(
+        self,
+        page: CDPPageClient,
+        js_locate: str,
+        js_center: str,
+        *,
+        fallback_url: str,
+        stay_same_tab: bool,
+        check_cancel: Callable[[], None] | None,
+    ) -> bool:
+        before_ids = {t.get("id") for t in self._list_page_targets()}
+        before_url = page.get_url()
+        clicked = False
+        try:
+            if stay_same_tab:
+                self._install_same_tab_guard(page)
+            if page.evaluate(js_locate, timeout=5.0) is not None:
+                self._sleep_checked(0.25, check_cancel)
+                pos = page.evaluate(js_center, timeout=5.0)
+                if isinstance(pos, list) and len(pos) == 2:
+                    page.mouse_click(float(pos[0]), float(pos[1]))
+                    clicked = True
+        except TaskCancelledError:
+            raise
+        except Exception as exc:
+            self.logger.debug("点击桌面端 Rewards 卡片异常，尝试备用访问: %s", exc)
+
+        if clicked:
+            self._dwell_after_click_and_guard(
+                page,
+                before_ids,
+                before_url,
+                random.uniform(4.0, 6.0),
+                stay_same_tab,
+                check_cancel,
+                go_back=False,
+            )
+            return True
+
+        if fallback_url and "rnoreward=1" not in fallback_url.lower():
+            tab = self._open_new_tab(fallback_url)
+            try:
+                tab.wait_dom_ready(timeout=20.0)
+                self._sleep_checked(random.uniform(4.0, 6.0), check_cancel)
+                return True
+            except TaskCancelledError:
+                raise
+            except Exception:
+                return False
+            finally:
+                self._close_tab(tab)
+        return False
 
     def capture_mobile_oauth_code(
         self,

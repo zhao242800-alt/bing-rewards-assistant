@@ -293,7 +293,8 @@ class RewardsOrchestrator:
                     or daily.mobile_read_count >= cfg.mobile_read_target_count
                     or daily.mobile_read_points >= daily.mobile_read_max_points
                 )
-                if pc_ok and ds_ok and ma_ok and ci_ok and rd_ok and not self.is_running():
+                desk_ok = (not cfg.enable_desktop_rewards) or daily.desktop_rewards_done
+                if pc_ok and ds_ok and ma_ok and ci_ok and rd_ok and desk_ok and not self.is_running():
                     daily.completed = True
                     snap_updates["status"] = "COMPLETED"
                     snap_updates["status_detail"] = "今日任务已完成"
@@ -434,8 +435,13 @@ class RewardsOrchestrator:
             ):
                 daily_set_cards, more_activity_cards, dapi_refreshed = self._run_mobile_phase(cfg, daily)
 
-            # Phase 2: Daily Set + More Activities + PC humanized search (reusing one Edge session only if needed)
-            if cfg.enable_daily_set or cfg.enable_more_activities or cfg.enable_pc_search:
+            # Phase 2: Daily Set + More Activities + Desktop Rewards App + PC humanized search
+            if (
+                cfg.enable_daily_set
+                or cfg.enable_more_activities
+                or cfg.enable_desktop_rewards
+                or cfg.enable_pc_search
+            ):
                 self._run_browser_phases(
                     cfg,
                     daily,
@@ -455,6 +461,7 @@ class RewardsOrchestrator:
             more_act_ok = (not cfg.enable_more_activities) or (
                 daily.more_act_total == 0 or daily.more_act_done >= daily.more_act_total
             )
+            desk_ok = (not cfg.enable_desktop_rewards) or daily.desktop_rewards_done
             checkin_ok = (not cfg.enable_mobile_checkin) or daily.mobile_checkin_done or self._skip_mobile_flag
             read_ok = (
                 (not cfg.enable_mobile_read)
@@ -462,7 +469,7 @@ class RewardsOrchestrator:
                 or daily.mobile_read_points >= daily.mobile_read_max_points
                 or self._skip_mobile_flag
             )
-            if pc_ok and daily_set_ok and more_act_ok and checkin_ok and read_ok:
+            if pc_ok and daily_set_ok and more_act_ok and desk_ok and checkin_ok and read_ok:
                 daily.completed = True
                 daily.cooldown_until = 0.0
                 self.state_store.save_daily_state(daily)
@@ -797,8 +804,9 @@ class RewardsOrchestrator:
             (not cfg.enable_more_activities)
             or (dapi_refreshed and not pending_more)
         )
+        desktop_already_done = (not cfg.enable_desktop_rewards) or daily.desktop_rewards_done
 
-        if pc_already_full and daily_set_already_full and more_act_already_full:
+        if pc_already_full and daily_set_already_full and more_act_already_full and desktop_already_done:
             if cfg.enable_daily_set:
                 self.logger.info(
                     "每日任务卡片今日已全部完成 (%d/%d 项，%d/%d 分)。",
@@ -839,8 +847,33 @@ class RewardsOrchestrator:
         ):
             self._run_flyout_cards_step(cfg, daily, pending_daily, pending_more)
 
+        if cfg.enable_desktop_rewards and not daily.desktop_rewards_done:
+            self._run_desktop_rewards_step(daily)
+
         if cfg.enable_pc_search:
             self._run_pc_phase(cfg, daily)
+
+    def _run_desktop_rewards_step(self, daily: DailyState) -> None:
+        assert self._browser is not None
+        while True:
+            self._check_control()
+            try:
+                self._emit_snapshot(
+                    status="RUNNING",
+                    status_detail="正在检查并完成电脑端 Rewards 应用专属任务...",
+                )
+                attempted = self._browser.complete_desktop_rewards_tasks(
+                    check_cancel=self._check_control
+                )
+                daily.desktop_rewards_done = True
+                self.state_store.save_daily_state(daily)
+                if attempted > 0:
+                    self.logger.info("电脑端 Rewards 应用任务检查完成（共尝试执行 %d 项）。", attempted)
+                else:
+                    self.logger.info("电脑端 Rewards 应用今日暂无待做专属任务或日常卡片。")
+                break
+            except (LoginRequiredError, HumanVerificationRequiredError) as err:
+                self._wait_for_user_intervention(err)
 
     def _run_flyout_cards_step(
         self,

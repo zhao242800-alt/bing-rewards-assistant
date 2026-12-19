@@ -268,6 +268,12 @@ pytest tests/test_core.py -v
 
 ## 更新日志
 
+### 2026-12-19
+- **新增电脑端 Microsoft Rewards 桌面应用专属任务支持（`https://rewards.bing.com/earn`）**：
+  - 在「任务范围与每日目标」新增 **「启用桌面端奖励任务」** 开关（默认开启，并持久化每日完成状态 `desktop_rewards_done` 至 `state.db`）；
+  - 执行阶段临时注入官方桌面应用标识（`MSRewards/Desktop/1.25.0` `User-Agent` 后缀与 `X-Rewards-Source: msrewards-desktop` 请求头），自动检查并完成「桌面奖励应用每周专属任务」及月度探索系列等未完成 `/earn/quest/` 任务，同时扫描并完成 `/earn` 页面「日常任务」中独立的高分活动卡片；完成后自动恢复正常浏览器 UA/请求头再执行 PC 搜索；
+  - 增强 `_MINIMIZED_SAME_TAB_GUARD_JS` 对 React Aria `[role="link"][href]` 控件的同页拦截支持。
+
 ### 2026-12-18
 - **修复移动端接口网络超时导致每日任务直接中断的问题**：
   - 为 [http_client.py](src/http_client.py) 增加瞬态网络错误（`TimeoutError` / `URLError` / `HTTPException`）自动重试机制；

@@ -18,6 +18,7 @@ class AppConfig:
     enable_pc_search: bool = True
     enable_daily_set: bool = True
     enable_more_activities: bool = True
+    enable_desktop_rewards: bool = True
     enable_mobile_checkin: bool = True
     enable_mobile_read: bool = True
 

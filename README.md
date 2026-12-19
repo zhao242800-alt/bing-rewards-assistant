@@ -269,6 +269,9 @@ pytest tests/test_core.py -v
 ## 更新日志
 
 ### 2026-12-19
+- **瘦身防膨胀：阻止 Edge 下载数百 MB 后台组件并自动清理冗余缓存**：
+  - 在 Edge 启动参数增加 `--disable-component-update` 与 `--disable-extensions`，防止运行期间在 `data/edge_profile/` 自动下载 `component_crx_cache`、`ProvenanceData` 等数百 MB 组件与模型包；
+  - 扩展 `_DISPOSABLE_PROFILE_PATHS` 自动清理清单，退出时一并清理 `component_crx_cache`、`ProvenanceData`、`Edge Wallet`、`Edge Shopping`、`Default/Extensions` 等非登录必需目录（严格保留 `Cookies` 与账号登录态）。
 - **新增电脑端 Microsoft Rewards 桌面应用专属任务支持（`https://rewards.bing.com/earn`）**：
   - 在「任务范围与每日目标」新增 **「启用桌面端奖励任务」** 开关（默认开启，并持久化每日完成状态 `desktop_rewards_done` 至 `state.db`）；
   - 执行阶段临时注入官方桌面应用标识（`MSRewards/Desktop/1.25.0` `User-Agent` 后缀与 `X-Rewards-Source: msrewards-desktop` 请求头），自动检查并完成「桌面奖励应用每周专属任务」及月度探索系列等未完成 `/earn/quest/` 任务，同时扫描并完成 `/earn` 页面「日常任务」中独立的高分活动卡片；完成后自动恢复正常浏览器 UA/请求头再执行 PC 搜索；

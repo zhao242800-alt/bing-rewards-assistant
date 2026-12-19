@@ -464,6 +464,10 @@ def test_native_tray_icon_and_profile_cache_pruning(tmp_path: Path) -> None:
     prof = tmp_path / "edge_profile"
     (prof / "BrowserMetrics").mkdir(parents=True)
     (prof / "BrowserMetrics" / "metrics.pma").write_bytes(b"x" * 2048)
+    (prof / "component_crx_cache").mkdir(parents=True)
+    (prof / "component_crx_cache" / "crx.bin").write_bytes(b"c" * 4096)
+    (prof / "ProvenanceData").mkdir(parents=True)
+    (prof / "ProvenanceData" / "model.bin").write_bytes(b"m" * 4096)
     (prof / "Default" / "Cache").mkdir(parents=True)
     (prof / "Default" / "Cache" / "data_0").write_bytes(b"y" * 4096)
     (prof / "Default" / "Network").mkdir(parents=True)
@@ -471,11 +475,16 @@ def test_native_tray_icon_and_profile_cache_pruning(tmp_path: Path) -> None:
     cookies_file.write_bytes(b"cookie-data")
 
     freed = prune_edge_profile_cache(prof)
-    assert freed >= 6144
+    assert freed >= 14336
     assert not (prof / "BrowserMetrics").exists()
+    assert not (prof / "component_crx_cache").exists()
+    assert not (prof / "ProvenanceData").exists()
     assert not (prof / "Default" / "Cache").exists()
     assert cookies_file.is_file()
     assert cookies_file.read_bytes() == b"cookie-data"
+
+    assert "--disable-component-update" in build_edge_launch_args()
+    assert "--disable-extensions" in build_edge_launch_args()
 
 
 def test_config_time_normalization_and_captcha_false_positive_guard() -> None:

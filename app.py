@@ -16,17 +16,23 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 ERROR_ALREADY_EXISTS = 183
-MUTEX_NAME = "Global\\BingRewardsAssistantV1Mutex"
+ERROR_ACCESS_DENIED = 5
+MUTEX_NAME = "Local\\BingRewardsAssistantV1Mutex"
 LOGS_DIR = PROJECT_ROOT / "logs"
 STARTUP_TRACE_LOG = LOGS_DIR / "startup_trace.log"
 STARTUP_ERROR_LOG = LOGS_DIR / "startup_error.log"
 BOOT_OK_MARKER = LOGS_DIR / ".boot_ok"
+MAX_AUX_LOG_BYTES = 512 * 1024
 
 
 def _append_trace(line: str, path: Path = STARTUP_TRACE_LOG) -> None:
-    """Append a timestamped UTF-8 line to early startup log without raising."""
+    """Append a timestamped UTF-8 line to early startup log without raising (with size cap)."""
     try:
         LOGS_DIR.mkdir(parents=True, exist_ok=True)
+        if path.is_file() and path.stat().st_size > MAX_AUX_LOG_BYTES:
+            tail = path.read_bytes()[-MAX_AUX_LOG_BYTES // 2 :]
+            nl = tail.find(b"\n")
+            path.write_bytes(tail[nl + 1 :] if nl >= 0 else tail)
         ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         with path.open("a", encoding="utf-8", errors="replace") as fh:
             fh.write(f"{ts} {line}\n")
@@ -81,18 +87,19 @@ def _install_global_excepthooks() -> None:
 
 
 def _acquire_single_instance_mutex():
-    """Ensure only one instance runs at a time on Windows (64-bit safe HANDLE)."""
+    """Ensure only one instance runs at a time on Windows (64-bit safe HANDLE + use_last_error)."""
     if sys.platform != "win32":
         return None
-    kernel32 = ctypes.windll.kernel32
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
     kernel32.CreateMutexW.restype = wintypes.HANDLE
     kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
     kernel32.CloseHandle.restype = wintypes.BOOL
-    kernel32.GetLastError.restype = wintypes.DWORD
 
+    ctypes.set_last_error(0)
     handle = kernel32.CreateMutexW(None, False, MUTEX_NAME)
-    if kernel32.GetLastError() == ERROR_ALREADY_EXISTS:
+    err = ctypes.get_last_error()
+    if err in (ERROR_ALREADY_EXISTS, ERROR_ACCESS_DENIED) or not handle:
         if handle:
             kernel32.CloseHandle(handle)
         return False
@@ -131,13 +138,16 @@ def main(argv: list[str] | None = None) -> int:
                     return 0
             except Exception as exc:
                 _append_trace(f"[MUTEX] wake failed: {exc}")
-            import tkinter as tk
-            from tkinter import messagebox
-
-            root = tk.Tk()
-            root.withdraw()
-            messagebox.showinfo("Bing Rewards 助手", "程序已经在运行中（请查看右下角系统托盘图标）。")
-            root.destroy()
+            if sys.platform == "win32":
+                try:
+                    ctypes.windll.user32.MessageBoxW(
+                        None,
+                        "程序已经在运行中（请查看右下角系统托盘图标）。",
+                        "Bing Rewards 助手",
+                        0x40,
+                    )
+                except Exception:
+                    pass
         return 0
 
     try:
@@ -177,7 +187,7 @@ def main(argv: list[str] | None = None) -> int:
             config.schedule_enabled,
             config.schedule_window_start,
             config.schedule_window_end,
-            token_store.exists(),
+            token_store.is_valid_stored(),
         )
         _append_trace("[INIT] modules and logger initialized, launching GUI")
 
@@ -214,7 +224,10 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     finally:
         if mutex and sys.platform == "win32":
-            ctypes.windll.kernel32.CloseHandle(mutex)
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.CloseHandle.restype = wintypes.BOOL
+            kernel32.CloseHandle(mutex)
 
 
 if __name__ == "__main__":

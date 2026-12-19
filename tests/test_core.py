@@ -1247,6 +1247,321 @@ def test_desktop_rewards_app_attribution_and_orchestrator_step(tmp_path: Path, m
     assert store.get_daily_state().completed is True
 
 
+def test_scheduler_respects_catchup_disabled_after_window_and_atomic_fields(tmp_path: Path) -> None:
+    store = StateStore(tmp_path / "sched_nocatchup.db")
+    cfg = AppConfig(
+        schedule_enabled=True,
+        schedule_window_start="09:00",
+        schedule_window_end="11:30",
+        schedule_catchup_enabled=False,
+    )
+    triggered: list[bool] = []
+    texts: list[str] = []
+    sched = DailyScheduler(
+        get_config=lambda: cfg,
+        state_store=store,
+        is_busy=lambda: False,
+        trigger_run=lambda: triggered.append(True),
+        on_schedule_update=lambda s: texts.append(s),
+        logger=logging.getLogger("test_sched_nc"),
+    )
+
+    # Booting at 14:00 with catchup disabled MUST NOT fall through to Case 2 and trigger
+    assert sched.check_once(now=datetime(2026, 12, 19, 14, 0, 0)) is False
+    assert triggered == []
+    assert any("已过今日窗口" in x for x in texts)
+
+    # Atomic field update must not clobber unrelated columns
+    store.update_daily_fields("2026-12-19", pc_points=42, pc_searches_done=14)
+    store.update_daily_fields("2026-12-19", completed=True)
+    st = store.get_daily_state("2026-12-19")
+    assert st.pc_points == 42
+    assert st.pc_searches_done == 14
+    assert st.completed is True
+
+    # Completed day updates scheduler label on next check
+    texts.clear()
+    assert sched.check_once(now=datetime(2026, 12, 19, 14, 5, 0)) is False
+    assert texts[-1] == "今日任务已完成"
+
+
+def test_websocket_close_sends_close_frame() -> None:
+    from src.cdp_client import LocalWebSocket
+
+    sent_frames: list[bytes] = []
+
+    class FakeSock:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def sendall(self, data: bytes) -> None:
+            sent_frames.append(data)
+
+        def close(self) -> None:
+            self.closed = True
+
+    ws = LocalWebSocket.__new__(LocalWebSocket)
+    ws._sock = FakeSock()
+    ws._buf = bytearray()
+    ws._closed = False
+
+    ws.close()
+    assert ws._closed is True
+    assert ws._sock.closed is True
+    assert len(sent_frames) == 1
+    # FIN(0x80) | CLOSE opcode(0x08) == 0x88
+    assert sent_frames[0][0] == 0x88
+
+
+def test_read_and_filter_log_keeps_older_matches_beyond_max_lines(tmp_path: Path) -> None:
+    from src.logging_setup import read_and_filter_log
+
+    log_path = tmp_path / "big.log"
+    lines = ["2026-12-18 09:00:00 [ERROR] 较早的严重报错记录"]
+    lines.extend(f"2026-12-19 10:00:{i % 60:02d} [INFO] 普通信息 #{i}" for i in range(250))
+    log_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    errors = read_and_filter_log(log_path, level="ERROR", max_lines=50)
+    assert len(errors) == 1
+    assert "较早的严重报错记录" in errors[0][1]
+
+    kw = read_and_filter_log(log_path, level="ALL", keyword="严重报错", max_lines=50)
+    assert len(kw) == 1
+
+
+def test_clean_query_phrase_decimals_vertical_bar_and_no_midword_truncation() -> None:
+    assert clean_query_phrase("日本发生7.2级强震") == "日本发生7.2级强震"
+    assert clean_query_phrase("视频丨两股冷空气接踵而来") == "两股冷空气接踵而来"
+    # Overlong clause with no fitting short sub-clause should be rejected instead of hard-sliced mid-word
+    assert clean_query_phrase("央视快评丨坚持不懈用党的创新理论武装全党") is None
+
+
+def test_mobile_rewards_null_activity_and_http_503_retry(tmp_path: Path, monkeypatch) -> None:
+    import io
+    import threading
+    import urllib.error
+    import urllib.request
+    from src.http_client import HttpResponse, http_request
+    from src.mobile_rewards import (
+        CHECKIN_APP_ID,
+        CHECKIN_CHANNEL,
+        CHECKIN_MOBILE_UA,
+        DAPI_ME_URL,
+        DEFAULT_APP_ID,
+        DEFAULT_MOBILE_CHANNEL,
+        DEFAULT_MOBILE_UA,
+        MobileRewardsClient,
+    )
+    import pytest
+
+    # 0. All mobile DAPI requests share one unified fixed device profile (no cross-OS switching)
+    assert DEFAULT_MOBILE_CHANNEL == CHECKIN_CHANNEL == "SAIOS"
+    assert DEFAULT_APP_ID == CHECKIN_APP_ID
+    assert DEFAULT_MOBILE_UA == CHECKIN_MOBILE_UA
+    assert "channel=SAIOS" in DAPI_ME_URL
+
+    # 1. perform_single_read handles {"response": {"activity": null}} without AttributeError
+    tok = TokenStore(tmp_path / "tok.bin")
+    client = MobileRewardsClient(tok, logging.getLogger("test_null_act"))
+    monkeypatch.setattr(
+        client,
+        "_dapi_post_with_retry",
+        lambda *_a, **_kw: HttpResponse(200, '{"response": {"activity": null}}', {}),
+    )
+    ok, pts = client.perform_single_read()
+    assert (ok, pts) == (True, 0)
+
+    # 2. http_request retries HTTP 503 and succeeds on retry
+    attempts = {"n": 0}
+
+    class FakeResp:
+        status = 200
+        headers = {"Content-Type": "application/json"}
+
+        def read(self) -> bytes:
+            return b'{"retried": true}'
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+    class FakeOpener:
+        def open(self, req, timeout=15.0):
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                raise urllib.error.HTTPError(
+                    req.full_url, 503, "Service Unavailable", hdrs={}, fp=io.BytesIO(b"busy")
+                )
+            return FakeResp()
+
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *_a: FakeOpener())
+    resp = http_request("GET", "https://example.com/api", retries=2, retry_delay=0.0)
+    assert attempts["n"] == 2
+    assert resp.status_code == 200
+
+    # 3. Pre-set stop_event aborts immediately
+    stop_ev = threading.Event()
+    stop_ev.set()
+    with pytest.raises(TimeoutError):
+        http_request("GET", "https://example.com/api", retries=2, stop_event=stop_ev)
+
+
+def test_orchestrator_else_timeout_desktop_unhydrated_and_overnight_refresh(tmp_path: Path, monkeypatch) -> None:
+    import time as time_mod
+    from src.mobile_rewards import MobileProgress
+    from src.orchestrator import RewardsOrchestrator
+    import src.orchestrator as orch_mod
+
+    # 1. Mobile read else-branch get_progress() timeout must NOT abort daily run with ERROR
+    store = StateStore(tmp_path / "else_to.db")
+    tok = TokenStore(tmp_path / "tok.bin")
+    cfg = AppConfig(
+        enable_pc_search=False,
+        enable_daily_set=False,
+        enable_more_activities=False,
+        enable_desktop_rewards=False,
+        enable_mobile_checkin=False,
+        enable_mobile_read=True,
+        mobile_read_target_count=2,
+        read_delay_min_sec=1,
+        read_delay_max_sec=1,
+    )
+    calls = {"gp": 0}
+
+    class ElseTimeoutClient:
+        def __init__(self, *_a, **_kw) -> None:
+            pass
+
+        def has_token(self) -> bool:
+            return True
+
+        def get_progress(self) -> MobileProgress:
+            calls["gp"] += 1
+            if calls["gp"] == 1:
+                return MobileProgress(balance=1000, read_points=0, read_max_points=6)
+            raise TimeoutError("read verify timed out")
+
+        def perform_single_read(self, **_kw):
+            return False, 0
+
+    monkeypatch.setattr(orch_mod, "MobileRewardsClient", ElseTimeoutClient)
+    statuses: list[str] = []
+    orch = RewardsOrchestrator(
+        get_config=lambda: cfg,
+        state_store=store,
+        token_store=tok,
+        logger=logging.getLogger("test_else_to"),
+        on_snapshot=lambda s: statuses.append(s.status),
+        on_notify=lambda _t, _m: None,
+    )
+    monkeypatch.setattr(orch, "_interruptible_sleep", lambda *_a, **_kw: None)
+    orch._run_safe()
+    assert "ERROR" not in statuses
+
+    # 2. Unhydrated /earn page must NOT mark desktop_rewards_done=True
+    store2 = StateStore(tmp_path / "desk_fail.db")
+    cfg2 = AppConfig(
+        enable_pc_search=False,
+        enable_daily_set=False,
+        enable_more_activities=False,
+        enable_desktop_rewards=True,
+        enable_mobile_checkin=False,
+        enable_mobile_read=False,
+    )
+
+    class FailingDeskBrowser:
+        last_desktop_rewards_ok = False
+
+        def __init__(self, *_a, **_kw) -> None:
+            pass
+
+        def start(self):
+            return None
+
+        def ensure_bing_logged_in(self) -> None:
+            return None
+
+        def complete_desktop_rewards_tasks(self, **_kw) -> int:
+            self.last_desktop_rewards_ok = False
+            return 0
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(orch_mod, "EdgeBrowserSession", FailingDeskBrowser)
+    orch2 = RewardsOrchestrator(
+        get_config=lambda: cfg2,
+        state_store=store2,
+        token_store=tok,
+        logger=logging.getLogger("test_desk_fail"),
+        on_snapshot=lambda _s: None,
+        on_notify=lambda _t, _m: None,
+    )
+    orch2._run_safe()
+    assert store2.get_daily_state().desktop_rewards_done is False
+    assert store2.get_daily_state().completed is False
+
+    # 3. Overnight refresh resets yesterday's COMPLETED status and pc_searches_done
+    class NewDayClient:
+        def __init__(self, *_a, **_kw) -> None:
+            pass
+
+        def has_token(self) -> bool:
+            return True
+
+        def get_progress(self) -> MobileProgress:
+            return MobileProgress(balance=5000, pc_points=0, pc_max_points=60, checkin_done=False)
+
+    monkeypatch.setattr(orch_mod, "MobileRewardsClient", NewDayClient)
+    cfg3 = AppConfig(enable_pc_search=True, enable_desktop_rewards=False)
+    store3 = StateStore(tmp_path / "overnight.db")
+    snaps3 = []
+    orch3 = RewardsOrchestrator(
+        get_config=lambda: cfg3,
+        state_store=store3,
+        token_store=tok,
+        logger=logging.getLogger("test_overnight"),
+        on_snapshot=lambda s: snaps3.append(s),
+        on_notify=lambda _t, _m: None,
+    )
+    orch3._snapshot.status = "COMPLETED"
+    orch3._snapshot.pc_searches_done = 20
+    orch3.refresh_mobile_status_async()
+    for _ in range(40):
+        if snaps3:
+            break
+        time_mod.sleep(0.05)
+    assert snaps3
+    assert snaps3[-1].status == "IDLE"
+    assert snaps3[-1].pc_searches_done == 0
+
+
+def test_config_corrupt_types_and_third_party_indexeddb_pruning(tmp_path: Path) -> None:
+    from src.pc_search import prune_edge_profile_cache
+
+    cfg_path = tmp_path / "bad_cfg.json"
+    cfg_path.write_text('{"cooldown_min_minutes": "bad_int", "bypass_proxy": true}', encoding="utf-8")
+    loaded = load_config(cfg_path)
+    assert loaded.cooldown_min_minutes == 5
+    assert loaded.bypass_proxy is True
+
+    prof = tmp_path / "edge_profile"
+    bing_idb = prof / "Default" / "IndexedDB" / "https_cn.bing.com_0.indexeddb.leveldb"
+    sina_idb = prof / "Default" / "IndexedDB" / "https_finance.sina.cn_0.indexeddb.leveldb"
+    bing_idb.mkdir(parents=True)
+    sina_idb.mkdir(parents=True)
+    (bing_idb / "CURRENT").write_bytes(b"bing-keep")
+    (sina_idb / "000003.log").write_bytes(b"s" * 2048)
+
+    freed = prune_edge_profile_cache(prof)
+    assert freed >= 2048
+    assert bing_idb.is_dir()
+    assert not sina_idb.exists()
+
+
+
 
 
 

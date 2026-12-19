@@ -56,6 +56,7 @@ class StateStore:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(self.db_path, timeout=15)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout = 15000")
         try:
             with conn:
                 yield conn
@@ -65,6 +66,11 @@ class StateStore:
     def _init_db(self) -> None:
         ensure_directories()
         with self._lock, self._connect() as conn:
+            try:
+                conn.execute("PRAGMA journal_mode = WAL")
+                conn.execute("PRAGMA synchronous = NORMAL")
+            except sqlite3.OperationalError:
+                pass
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS query_history (
@@ -193,6 +199,51 @@ class StateStore:
         state.updated_at = time.time()
         with self._lock, self._connect() as conn:
             self._upsert_locked(conn, state)
+
+    def update_daily_fields(self, day: str | None = None, **fields: object) -> DailyState:
+        """Atomically update specific columns of a day's record without overwriting sibling fields."""
+        target_day = day or self.today_str()
+        valid_fields = DailyState.__dataclass_fields__.keys() - {"day"}
+        updates = {k: v for k, v in fields.items() if k in valid_fields}
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM daily_state WHERE day = ?", (target_day,)).fetchone()
+            if row is None:
+                state = DailyState(day=target_day, updated_at=time.time())
+            else:
+                state = self._row_to_state(row)
+            for k, v in updates.items():
+                setattr(state, k, v)
+            state.updated_at = time.time()
+            self._upsert_locked(conn, state)
+            return state
+
+    @staticmethod
+    def _row_to_state(row: sqlite3.Row) -> DailyState:
+        return DailyState(
+            day=row["day"],
+            pc_points=int(row["pc_points"]),
+            pc_max_points=int(row["pc_max_points"]),
+            pc_searches_done=int(row["pc_searches_done"]),
+            slack_searches=int(row["slack_searches"]),
+            mobile_checkin_done=bool(row["mobile_checkin_done"]),
+            mobile_read_count=int(row["mobile_read_count"]),
+            mobile_read_points=int(row["mobile_read_points"]),
+            mobile_read_max_points=int(row["mobile_read_max_points"]),
+            daily_set_done=int(row["daily_set_done"]),
+            daily_set_total=int(row["daily_set_total"]),
+            daily_set_points=int(row["daily_set_points"]),
+            daily_set_max_points=int(row["daily_set_max_points"]),
+            more_act_done=int(row["more_act_done"]),
+            more_act_total=int(row["more_act_total"]),
+            more_act_points=int(row["more_act_points"]),
+            more_act_max_points=int(row["more_act_max_points"]),
+            desktop_rewards_done=bool(row["desktop_rewards_done"]),
+            cooldown_until=float(row["cooldown_until"]),
+            scheduled_time=str(row["scheduled_time"]),
+            schedule_triggered=bool(row["schedule_triggered"]),
+            completed=bool(row["completed"]),
+            updated_at=float(row["updated_at"]),
+        )
 
     @staticmethod
     def _upsert_locked(conn: sqlite3.Connection, state: DailyState) -> None:

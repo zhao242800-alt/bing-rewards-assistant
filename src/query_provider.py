@@ -13,15 +13,17 @@ from .state_store import StateStore
 
 # Prefixes and clickbait noise common in Chinese news headlines
 _NOISE_PREFIX_RE = re.compile(
-    r"^(?:突发|快讯|重磅|最新|独家|官宣|热议|关注|回应|曝|网传|视频|实拍|现场|专家|学者|官方|警方|通报|媒体|央视|新华社|人民日报)[：:|\s]+"
+    r"^(?:突发|快讯|重磅|最新|独家|官宣|热议|关注|回应|曝|网传|视频|实拍|现场|专家|学者|官方|警方|通报|媒体|央视快评|央视网评|央视新闻|央视|新华社快讯|新华社|人民日报评|人民日报|极目深度|澎湃评论)[：:|｜丨\s]+"
 )
 _NOISE_SUFFIX_RE = re.compile(
     r"(?:监控曝光|画面曝光|现场曝光|最新回应|官方回应|引热议|冲上热搜|网友炸锅|让人绷不住了|真相曝光|来了|要来了)[！!。.\s]*$"
 )
 _BRACKET_RE = re.compile(r"[【\[（(][^】\]）)]{1,14}[】\]）)]")
 _QUOTE_RE = re.compile(r"[“”\"'‘’《》〈〉「」『』#]")
-_SPLIT_PUNCT_RE = re.compile(r"[，,。；;：:！？!?|｜/、\s]+")
-_ALLOWED_CHAR_RE = re.compile(r"[^\u4e00-\u9fffA-Za-z0-9\s\-]")
+_SPLIT_PUNCT_RE = re.compile(r"[，,。；;：:！？!?|｜丨/、\s]+")
+_ALLOWED_CHAR_RE = re.compile(r"[^\u4e00-\u9fffA-Za-z0-9\s\-\.]")
+_STRAY_DOT_RE = re.compile(r"(?<!\d)\.|\.(?!\d)")
+_DANGLING_TAIL_RE = re.compile(r"(?:[的了在和与及被把将对向从为让给使]|第\d*)$")
 
 LOCAL_FALLBACK_QUERIES: list[str] = [
     # 科技与数码
@@ -154,7 +156,7 @@ LOCAL_FALLBACK_QUERIES: list[str] = [
 
 
 def clean_query_phrase(raw: str, min_len: int = 4, max_len: int = 12) -> str | None:
-    """Transform a raw news headline into a natural 4-12 char Chinese search phrase."""
+    """Transform a raw news headline into a natural 4-12 char Chinese search phrase without mid-word truncation."""
     if not raw:
         return None
 
@@ -163,43 +165,54 @@ def clean_query_phrase(raw: str, min_len: int = 4, max_len: int = 12) -> str | N
     text = _QUOTE_RE.sub("", text)
     text = _NOISE_PREFIX_RE.sub("", text)
     text = _NOISE_SUFFIX_RE.sub("", text)
+    # Keep decimal points inside numbers (e.g. 7.2级强震), strip stray dots and other punctuation
     text = _ALLOWED_CHAR_RE.sub(" ", text)
+    text = _STRAY_DOT_RE.sub(" ", text)
     text = re.sub(r"\s+", " ", text).strip()
 
     if not text:
         return None
 
-    # Split into natural clauses on punctuation/whitespace and pick the best core phrase
-    clauses = [c.strip() for c in _SPLIT_PUNCT_RE.split(text) if c.strip()]
+    # Split into natural clauses on punctuation/bars/whitespace and strip any residual prefix
+    clauses = []
+    for part in _SPLIT_PUNCT_RE.split(text):
+        c = _NOISE_PREFIX_RE.sub("", part.strip()).strip(" -.")
+        if c:
+            clauses.append(c)
     if not clauses:
         return None
 
-    # Prefer a clause that already fits nicely into [min_len, max_len]
-    fitting = [c for c in clauses if min_len <= len(c) <= max_len and not c.isdigit()]
+    # 1. Prefer a complete clause that already fits naturally in [min_len, max_len]
+    fitting = [
+        c
+        for c in clauses
+        if min_len <= len(c.replace(" ", "")) <= max_len
+        and not c.replace(".", "").isdigit()
+        and not _DANGLING_TAIL_RE.search(c)
+    ]
     if fitting:
         candidate = fitting[0]
     else:
-        # Combine short clauses or trim the most informative clause
+        # 2. Combine short complete clauses only if the combination fits naturally without hard-slicing
         combined = ""
         for clause in clauses:
+            if len(clause.replace(" ", "")) > max_len:
+                continue
             if not combined:
                 combined = clause
             elif len(combined) + len(clause) + 1 <= max_len:
                 combined = f"{combined} {clause}"
-            elif len(combined) < min_len:
-                remaining = max_len - len(combined)
-                combined = f"{combined}{clause[:remaining]}"
-                break
             else:
                 break
-        candidate = combined[:max_len].strip()
+        candidate = combined.strip()
 
-    # Remove trailing isolated English/number fragments or stray dashes
-    candidate = candidate.strip(" -")
-    compact_len = len(candidate.replace(" ", ""))
-    if compact_len < min_len:
+    candidate = candidate.strip(" -.")
+    compact = candidate.replace(" ", "")
+    if len(compact) < min_len or len(compact) > max_len:
         return None
-    if candidate.replace(" ", "").isdigit():
+    if compact.replace(".", "").isdigit():
+        return None
+    if _DANGLING_TAIL_RE.search(candidate):
         return None
     return candidate
 
@@ -221,6 +234,22 @@ class QueryProvider:
         self._hot_cache: list[str] = []
         self._cache_ts: float = 0.0
         self._session_used: set[str] = set()
+        self._recent_cache: set[str] | None = None
+        self._recent_cache_ts: float = 0.0
+
+    def _get_recent_excluded(self) -> set[str]:
+        now = time.monotonic()
+        if self._recent_cache is None or (now - self._recent_cache_ts) > 600.0:
+            self._recent_cache = self.state_store.get_recent_queries(days=30)
+            self._recent_cache_ts = now
+        return self._recent_cache | self._session_used
+
+    def mark_used(self, query: str) -> None:
+        cleaned = query.strip()
+        if cleaned:
+            self._session_used.add(cleaned)
+            if self._recent_cache is not None:
+                self._recent_cache.add(cleaned)
 
     def _http_get(self, url: str, timeout: int = 8) -> HttpResponse:
         headers = {
@@ -307,8 +336,7 @@ class QueryProvider:
 
     def next_query(self, custom_keywords: Iterable[str] = ()) -> str:
         """Pick one natural Chinese search query avoiding 30-day history and session duplicates."""
-        recent = self.state_store.get_recent_queries(days=30)
-        excluded = recent | self._session_used
+        excluded = self._get_recent_excluded()
 
         # 1. Custom user keywords first (cleaned softly, allowing exact user intent)
         custom_pool = [kw.strip() for kw in custom_keywords if kw and kw.strip() and kw.strip() not in excluded]

@@ -102,18 +102,26 @@ class DailyScheduler:
             self._on_schedule_update(text)
             return text
 
+        eh, em = parse_hhmm(cfg.schedule_window_end, 11, 30)
+        window_end_dt = now_dt.replace(hour=eh, minute=em, second=0, microsecond=0)
+        sh, sm = parse_hhmm(cfg.schedule_window_start, 9, 0)
+        window_start_dt = now_dt.replace(hour=sh, minute=sm, second=0, microsecond=0)
+
         # Roll or validate today's random time inside configured window
         if not state.scheduled_time or not time_in_window(
             state.scheduled_time, cfg.schedule_window_start, cfg.schedule_window_end
         ):
-            state.scheduled_time = pick_random_time_in_window(
-                cfg.schedule_window_start, cfg.schedule_window_end
+            # When booting mid-window, pick from remaining window (+2m buffer) instead of firing instantly
+            effective_start = cfg.schedule_window_start
+            if window_start_dt <= now_dt <= window_end_dt:
+                buffered = min(window_end_dt, now_dt + timedelta(minutes=2))
+                effective_start = buffered.strftime("%H:%M")
+            new_time = pick_random_time_in_window(effective_start, cfg.schedule_window_end)
+            state = self._state_store.update_daily_fields(
+                today,
+                scheduled_time=new_time,
+                schedule_triggered=False,
             )
-            state.schedule_triggered = False
-            self._state_store.save_daily_state(state)
-
-        eh, em = parse_hhmm(cfg.schedule_window_end, 11, 30)
-        window_end_dt = now_dt.replace(hour=eh, minute=em, second=0, microsecond=0)
 
         if state.schedule_triggered:
             text = f"今日已于 {state.scheduled_time} 触发"
@@ -124,6 +132,7 @@ class DailyScheduler:
                     self._catchup_at = now_dt + timedelta(minutes=cfg.schedule_catchup_delay_min)
                 text = f"错过窗口，将于 {self._catchup_at.strftime('%H:%M')} 自动补跑"
             else:
+                self._catchup_at = None
                 text = f"已过今日窗口 ({cfg.schedule_window_end})"
         else:
             self._catchup_at = None
@@ -141,7 +150,10 @@ class DailyScheduler:
         now_dt = now or datetime.now()
         today = now_dt.date().isoformat()
         state = self._state_store.get_daily_state(today)
-        if state.completed or state.schedule_triggered or self._is_busy():
+        if state.completed:
+            self._on_schedule_update("今日任务已完成")
+            return False
+        if state.schedule_triggered or self._is_busy():
             return False
 
         self.recompute_plan(now_dt)
@@ -150,8 +162,7 @@ class DailyScheduler:
         # Case 1: Late-boot catch-up
         if self._catchup_day == today and self._catchup_at is not None:
             if now_dt >= self._catchup_at:
-                state.schedule_triggered = True
-                self._state_store.save_daily_state(state)
+                self._state_store.update_daily_fields(today, schedule_triggered=True)
                 self._catchup_at = None
                 self._logger.info("触发晚开机自动补跑任务...")
                 self._on_schedule_update("已触发自动补跑")
@@ -159,12 +170,17 @@ class DailyScheduler:
                 return True
             return False
 
+        # Respect schedule_catchup_enabled=False when already past today's window end
+        eh, em = parse_hhmm(cfg.schedule_window_end, 11, 30)
+        window_end_dt = now_dt.replace(hour=eh, minute=em, second=0, microsecond=0)
+        if now_dt > window_end_dt:
+            return False
+
         # Case 2: Normal randomized time inside window
         sh, sm = parse_hhmm(state.scheduled_time, 9, 0)
         target_dt = now_dt.replace(hour=sh, minute=sm, second=0, microsecond=0)
         if now_dt >= target_dt:
-            state.schedule_triggered = True
-            self._state_store.save_daily_state(state)
+            self._state_store.update_daily_fields(today, schedule_triggered=True)
             self._logger.info("到达今日随机计划时间 %s，自动启动任务...", state.scheduled_time)
             self._on_schedule_update(f"已于 {state.scheduled_time} 自动触发")
             self._trigger_run()

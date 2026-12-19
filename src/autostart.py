@@ -18,8 +18,8 @@ def build_autostart_command(vbs_path: Path = VBS_LAUNCHER_PATH) -> str:
     return f'wscript.exe "{vbs_path}" --minimized'
 
 
-def is_autostart_enabled() -> bool:
-    """Check whether BingRewardsAssistant is registered and not disabled in StartupApproved."""
+def is_autostart_enabled(vbs_path: Path | None = VBS_LAUNCHER_PATH) -> bool:
+    """Check whether BingRewardsAssistant is registered for current path and not disabled in StartupApproved."""
     if os.name != "nt":
         return False
     try:
@@ -29,6 +29,10 @@ def is_autostart_enabled() -> bool:
             val, _ = winreg.QueryValueEx(key, APP_VALUE_NAME)
             if not val:
                 return False
+            if vbs_path is not None:
+                expected_norm = os.path.normcase(os.path.normpath(str(vbs_path)))
+                if expected_norm not in os.path.normcase(os.path.normpath(str(val))):
+                    return False
         try:
             with winreg.OpenKey(winreg.HKEY_CURRENT_USER, STARTUP_APPROVED_KEY_PATH, 0, winreg.KEY_READ) as sa_key:
                 sa_val, _ = winreg.QueryValueEx(sa_key, APP_VALUE_NAME)
@@ -67,5 +71,13 @@ def set_autostart(enabled: bool, vbs_path: Path = VBS_LAUNCHER_PATH) -> None:
         try:
             with winreg.CreateKey(winreg.HKEY_CURRENT_USER, STARTUP_APPROVED_KEY_PATH) as sa_key:
                 winreg.SetValueEx(sa_key, APP_VALUE_NAME, 0, winreg.REG_BINARY, _APPROVED_ENABLED_BYTES)
+        except OSError:
+            pass
+    else:
+        try:
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER, STARTUP_APPROVED_KEY_PATH, 0, winreg.KEY_SET_VALUE
+            ) as sa_key:
+                winreg.DeleteValue(sa_key, APP_VALUE_NAME)
         except OSError:
             pass

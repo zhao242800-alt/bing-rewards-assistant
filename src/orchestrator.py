@@ -44,6 +44,7 @@ class TaskSnapshot:
     more_act_total: int = 0
     more_act_points: int = 0
     more_act_max_points: int = 0
+    desktop_rewards_done: bool = False
     mobile_checkin_done: bool = False
     mobile_checkin_streak: int = 0
     mobile_read_count: int = 0
@@ -76,12 +77,16 @@ class RewardsOrchestrator:
         self._on_notify = on_notify
 
         self._lock = threading.Lock()
+        self._browser_op_lock = threading.Lock()
+        self._refresh_lock = threading.Lock()
+        self._manual_browser_busy = False
         self._worker: threading.Thread | None = None
         self._stop_event = threading.Event()
         self._pause_event = threading.Event()  # set = paused
         self._intervention_event = threading.Event()  # set = user acknowledged/resolved
         self._skip_mobile_flag = False
         self._browser: EdgeBrowserSession | None = None
+        self._query_provider: QueryProvider | None = None
 
         self._snapshot = self._build_initial_snapshot()
 
@@ -104,12 +109,13 @@ class RewardsOrchestrator:
             more_act_total=daily.more_act_total,
             more_act_points=daily.more_act_points,
             more_act_max_points=daily.more_act_max_points,
+            desktop_rewards_done=daily.desktop_rewards_done,
             mobile_checkin_done=daily.mobile_checkin_done,
             mobile_read_count=daily.mobile_read_count,
             mobile_read_max_count=cfg.mobile_read_target_count,
             mobile_read_points=daily.mobile_read_points,
             mobile_read_max_points=daily.mobile_read_max_points,
-            oauth_connected=self.token_store.exists(),
+            oauth_connected=self.token_store.is_valid_stored(),
         )
 
     def get_snapshot(self) -> TaskSnapshot:
@@ -128,15 +134,19 @@ class RewardsOrchestrator:
 
     def start(self) -> bool:
         """Start the daily task workflow in a background thread."""
-        if self.is_running():
-            return False
-        self._stop_event.clear()
-        self._pause_event.clear()
-        self._intervention_event.clear()
-        self._skip_mobile_flag = False
-        self._worker = threading.Thread(target=self._run_safe, name="RewardsWorker", daemon=True)
-        self._worker.start()
-        return True
+        with self._browser_op_lock:
+            if self.is_running():
+                return False
+            if self._manual_browser_busy:
+                self.logger.warning("手动登录或 OAuth 授权浏览器仍在打开，请先关闭后再开始任务。")
+                return False
+            self._stop_event.clear()
+            self._pause_event.clear()
+            self._intervention_event.clear()
+            self._skip_mobile_flag = False
+            self._worker = threading.Thread(target=self._run_safe, name="RewardsWorker", daemon=True)
+            self._worker.start()
+            return True
 
     def stop(self) -> None:
         """Request immediate graceful stop."""
@@ -144,6 +154,29 @@ class RewardsOrchestrator:
         self._pause_event.clear()
         self._intervention_event.set()
         self.logger.info("收到停止指令，正在安全中止任务...")
+
+    def shutdown(self, timeout: float = 5.0) -> None:
+        """Stop worker thread and ensure Edge browser process is cleanly closed before exit."""
+        self.stop()
+        worker = self._worker
+        if worker is not None and worker.is_alive():
+            worker.join(timeout=timeout)
+        browser = self._browser
+        if browser is not None:
+            try:
+                browser.close()
+            except Exception:
+                pass
+            self._browser = None
+
+    def apply_live_window_mode(self, mode: str) -> None:
+        """Apply updated Edge window mode immediately if a browser session is active."""
+        browser = self._browser
+        if browser is not None:
+            try:
+                browser.apply_window_mode(mode)
+            except Exception:
+                pass
 
     def toggle_pause(self) -> bool:
         """Pause or resume running task. Returns True if now paused."""
@@ -170,12 +203,28 @@ class RewardsOrchestrator:
         """Open Edge to perform one-click Microsoft Mobile OAuth authorization."""
 
         def _worker() -> None:
+            with self._browser_op_lock:
+                if self._manual_browser_busy:
+                    msg = "已有专属 Edge 登录或 OAuth 授权窗口正在运行，请勿重复点击。"
+                    self.logger.warning(msg)
+                    if on_done:
+                        on_done(False, msg)
+                    return
+                if self.is_running() and self._snapshot.status != "WAITING_USER":
+                    msg = "任务正在运行中，请先停止任务或等待暂停后再进行 OAuth 授权。"
+                    self.logger.warning(msg)
+                    if on_done:
+                        on_done(False, msg)
+                    return
+                self._manual_browser_busy = True
+
             cfg = self._get_config()
             mobile_client = MobileRewardsClient(
                 self.token_store, self.logger, bypass_proxy=cfg.bypass_proxy
             )
-            own_browser = self._browser is None
-            browser = self._browser or EdgeBrowserSession(cfg, self.logger)
+            shared_browser = self._browser if self._snapshot.status == "WAITING_USER" else None
+            own_browser = shared_browser is None
+            browser = shared_browser or EdgeBrowserSession(cfg, self.logger)
             try:
                 code = browser.capture_mobile_oauth_code(timeout_seconds=240)
                 mobile_client.exchange_code_for_token(code)
@@ -194,6 +243,8 @@ class RewardsOrchestrator:
             finally:
                 if own_browser:
                     browser.close()
+                with self._browser_op_lock:
+                    self._manual_browser_busy = False
 
         threading.Thread(target=_worker, name="OAuthHelper", daemon=True).start()
 
@@ -201,9 +252,14 @@ class RewardsOrchestrator:
         """Launch the dedicated Edge window on cn.bing.com for first-time manual sign-in."""
 
         def _worker() -> None:
-            if self.is_running():
-                self.logger.info("任务正在运行中，请直接在当前已打开的 Edge 窗口中登录。")
-                return
+            with self._browser_op_lock:
+                if self.is_running():
+                    self.logger.info("任务正在运行中，请直接在当前已打开的 Edge 窗口中登录。")
+                    return
+                if self._manual_browser_busy:
+                    self.logger.info("专属 Edge 手动登录/授权窗口已打开，请直接使用当前窗口。")
+                    return
+                self._manual_browser_busy = True
             cfg = self._get_config()
             browser = EdgeBrowserSession(cfg, self.logger)
             try:
@@ -211,13 +267,15 @@ class RewardsOrchestrator:
                 page.navigate("https://cn.bing.com/", wait_ready_timeout=25.0)
                 self.logger.info("已打开专属 Edge 窗口。完成微软账号登录后直接关闭该浏览器窗口即可保存登录态。")
                 # Keep browser alive until user closes it manually
-                while browser.is_page_open():
+                while browser.is_page_open() and not self._stop_event.is_set():
                     time.sleep(0.5)
                 self.logger.info("手动登录窗口已关闭，专属登录态已持久化。")
             except Exception as exc:
                 self.logger.error("打开手动登录窗口失败: %s", exc)
             finally:
                 browser.close()
+                with self._browser_op_lock:
+                    self._manual_browser_busy = False
 
         threading.Thread(target=_worker, name="ManualLoginHelper", daemon=True).start()
 
@@ -225,32 +283,61 @@ class RewardsOrchestrator:
         """Query live balance, PC search, Daily Set, mobile check-in, and reading progress."""
 
         def _worker() -> None:
-            cfg = self._get_config()
-            client = MobileRewardsClient(self.token_store, self.logger, bypass_proxy=cfg.bypass_proxy)
-            if not client.has_token():
-                self._emit_snapshot(oauth_connected=False)
-                if not quiet_if_no_token:
-                    self.logger.info("尚未授权移动端 OAuth，无法自动刷新积分。")
+            if not self._refresh_lock.acquire(blocking=False):
                 return
             try:
+                cfg = self._get_config()
+                client = MobileRewardsClient(self.token_store, self.logger, bypass_proxy=cfg.bypass_proxy)
+                if not client.has_token():
+                    daily = self.state_store.get_daily_state()
+                    updates: dict[str, object] = {
+                        "oauth_connected": False,
+                        "pc_searches_done": daily.pc_searches_done,
+                        "desktop_rewards_done": daily.desktop_rewards_done,
+                    }
+                    if not daily.completed and not self.is_running() and self._snapshot.status == "COMPLETED":
+                        updates["status"] = "IDLE"
+                        updates["status_detail"] = "就绪"
+                    self._emit_snapshot(**updates)
+                    if not quiet_if_no_token:
+                        self.logger.info("尚未授权移动端 OAuth，无法自动刷新积分。")
+                    return
                 prog = client.get_progress()
-                daily = self.state_store.get_daily_state()
-                daily.mobile_checkin_done = prog.checkin_done
-                daily.mobile_read_count = prog.read_count
-                daily.mobile_read_points = prog.read_points
-                daily.mobile_read_max_points = prog.read_max_points
+                # Avoid clobbering active worker state if a run started while HTTP request was in-flight
+                if self.is_running():
+                    return
+                today = self.state_store.today_str()
+                field_updates: dict[str, object] = {
+                    "mobile_checkin_done": prog.checkin_done,
+                    "mobile_read_count": prog.read_count,
+                    "mobile_read_points": prog.read_points,
+                    "mobile_read_max_points": prog.read_max_points,
+                    "more_act_done": prog.more_activities_done_count,
+                    "more_act_total": prog.more_activities_total_count,
+                    "more_act_points": prog.more_activities_points,
+                    "more_act_max_points": prog.more_activities_max_points,
+                }
                 if prog.daily_set_total_count > 0:
-                    daily.daily_set_done = prog.daily_set_done_count
-                    daily.daily_set_total = prog.daily_set_total_count
-                    daily.daily_set_points = prog.daily_set_points
-                    daily.daily_set_max_points = prog.daily_set_max_points
-                daily.more_act_done = prog.more_activities_done_count
-                daily.more_act_total = prog.more_activities_total_count
-                daily.more_act_points = prog.more_activities_points
-                daily.more_act_max_points = prog.more_activities_max_points
-                snap_updates = {
+                    field_updates.update(
+                        daily_set_done=prog.daily_set_done_count,
+                        daily_set_total=prog.daily_set_total_count,
+                        daily_set_points=prog.daily_set_points,
+                        daily_set_max_points=prog.daily_set_max_points,
+                    )
+                if prog.pc_points is not None:
+                    field_updates["pc_points"] = prog.pc_points
+                    if prog.pc_max_points:
+                        field_updates["pc_max_points"] = prog.pc_max_points
+
+                daily = self.state_store.update_daily_fields(today, **field_updates)
+                pc_target = self._compute_pc_target(cfg, daily, daily.pc_max_points)
+                snap_updates: dict[str, object] = {
                     "oauth_connected": True,
                     "total_balance": prog.balance,
+                    "pc_points": daily.pc_points,
+                    "pc_max_points": daily.pc_max_points,
+                    "pc_target_points": pc_target,
+                    "pc_searches_done": daily.pc_searches_done,
                     "mobile_checkin_done": prog.checkin_done,
                     "mobile_checkin_streak": prog.checkin_streak,
                     "mobile_read_count": prog.read_count,
@@ -265,21 +352,12 @@ class RewardsOrchestrator:
                     "more_act_total": daily.more_act_total,
                     "more_act_points": daily.more_act_points,
                     "more_act_max_points": daily.more_act_max_points,
+                    "desktop_rewards_done": daily.desktop_rewards_done,
                 }
-                if prog.pc_points is not None:
-                    daily.pc_points = prog.pc_points
-                    if prog.pc_max_points:
-                        daily.pc_max_points = prog.pc_max_points
-                    snap_updates["pc_points"] = daily.pc_points
-                    snap_updates["pc_max_points"] = daily.pc_max_points
-                    snap_updates["pc_target_points"] = self._compute_pc_target(
-                        cfg, daily, daily.pc_max_points
-                    )
 
-                # Mark today completed immediately if all enabled tasks are already done
+                # Evaluate today's completion cleanly (including overnight reset from yesterday's COMPLETED)
                 pc_ok = (not cfg.enable_pc_search) or (
-                    prog.pc_points is not None
-                    and daily.pc_points >= self._compute_pc_target(cfg, daily, daily.pc_max_points)
+                    prog.pc_points is not None and daily.pc_points >= pc_target
                 )
                 ds_ok = (not cfg.enable_daily_set) or (
                     daily.daily_set_total == 0 or daily.daily_set_done >= daily.daily_set_total
@@ -294,12 +372,16 @@ class RewardsOrchestrator:
                     or daily.mobile_read_points >= daily.mobile_read_max_points
                 )
                 desk_ok = (not cfg.enable_desktop_rewards) or daily.desktop_rewards_done
-                if pc_ok and ds_ok and ma_ok and ci_ok and rd_ok and desk_ok and not self.is_running():
-                    daily.completed = True
-                    snap_updates["status"] = "COMPLETED"
-                    snap_updates["status_detail"] = "今日任务已完成"
+                if not self.is_running():
+                    if pc_ok and ds_ok and ma_ok and ci_ok and rd_ok and desk_ok:
+                        if not daily.completed:
+                            self.state_store.update_daily_fields(today, completed=True)
+                        snap_updates["status"] = "COMPLETED"
+                        snap_updates["status_detail"] = "今日任务已完成"
+                    elif self._snapshot.status == "COMPLETED":
+                        snap_updates["status"] = "IDLE"
+                        snap_updates["status_detail"] = "就绪"
 
-                self.state_store.save_daily_state(daily)
                 self._emit_snapshot(**snap_updates)
                 more_str = (
                     f" | 更多活动={daily.more_act_done}/{daily.more_act_total}({daily.more_act_points}/{daily.more_act_max_points}分)"
@@ -324,6 +406,8 @@ class RewardsOrchestrator:
                 )
             except Exception as exc:
                 self.logger.warning("刷新积分进度失败: %s", exc)
+            finally:
+                self._refresh_lock.release()
 
         threading.Thread(target=_worker, name="RefreshStatusHelper", daemon=True).start()
 
@@ -402,7 +486,7 @@ class RewardsOrchestrator:
                     daily.slack_searches = random.randint(1, cfg.random_slack_max_searches)
                 else:
                     daily.slack_searches = 0
-                self.state_store.save_daily_state(daily)
+                self.state_store.update_daily_fields(daily.day, slack_searches=daily.slack_searches)
             slack_pts = daily.slack_searches * cfg.pc_points_per_search
             return max(cfg.pc_points_per_search, base_cap - slack_pts)
         return base_cap
@@ -418,7 +502,9 @@ class RewardsOrchestrator:
             status_detail="正在初始化今日任务...",
             intervention_reason="",
             intervention_message="",
-            oauth_connected=self.token_store.exists(),
+            pc_searches_done=daily.pc_searches_done,
+            desktop_rewards_done=daily.desktop_rewards_done,
+            oauth_connected=self.token_store.is_valid_stored(),
         )
         self.logger.info("===== 开始执行每日任务 (%s) =====", daily.day)
 
@@ -450,8 +536,24 @@ class RewardsOrchestrator:
                     dapi_refreshed=dapi_refreshed,
                 )
 
-            # Check overall completion
+            # Check overall completion (re-sync once from DAPI if card status looks stale after timeout)
             daily = self.state_store.get_daily_state(daily.day)
+            if self.token_store.is_valid_stored() and (
+                (cfg.enable_daily_set and daily.daily_set_total > 0 and daily.daily_set_done < daily.daily_set_total)
+                or (cfg.enable_more_activities and daily.more_act_total > 0 and daily.more_act_done < daily.more_act_total)
+            ):
+                try:
+                    sync_client = MobileRewardsClient(
+                        self.token_store,
+                        self.logger,
+                        bypass_proxy=cfg.bypass_proxy,
+                        stop_event=self._stop_event,
+                    )
+                    fresh = sync_client.get_progress()
+                    self._sync_card_progress(daily, fresh)
+                except Exception:
+                    pass
+
             pc_ok = (not cfg.enable_pc_search) or (
                 daily.pc_points >= self._compute_pc_target(cfg, daily, daily.pc_max_points)
             )
@@ -470,9 +572,11 @@ class RewardsOrchestrator:
                 or self._skip_mobile_flag
             )
             if pc_ok and daily_set_ok and more_act_ok and desk_ok and checkin_ok and read_ok:
-                daily.completed = True
-                daily.cooldown_until = 0.0
-                self.state_store.save_daily_state(daily)
+                daily = self.state_store.update_daily_fields(
+                    daily.day,
+                    completed=True,
+                    cooldown_until=0.0,
+                )
                 more_summary = (
                     f" | 更多活动 {daily.more_act_done}/{daily.more_act_total}项"
                     if daily.more_act_total > 0
@@ -517,9 +621,48 @@ class RewardsOrchestrator:
                 self._browser.close()
                 self._browser = None
 
+    def _sync_card_progress(self, daily: DailyState, prog) -> None:
+        """Persist Daily Set & More Activities counts from a DAPI progress snapshot."""
+        updates: dict[str, object] = {
+            "more_act_done": prog.more_activities_done_count,
+            "more_act_total": prog.more_activities_total_count,
+            "more_act_points": prog.more_activities_points,
+            "more_act_max_points": prog.more_activities_max_points,
+        }
+        daily.more_act_done = prog.more_activities_done_count
+        daily.more_act_total = prog.more_activities_total_count
+        daily.more_act_points = prog.more_activities_points
+        daily.more_act_max_points = prog.more_activities_max_points
+        if prog.daily_set_total_count > 0:
+            daily.daily_set_done = prog.daily_set_done_count
+            daily.daily_set_total = prog.daily_set_total_count
+            daily.daily_set_points = prog.daily_set_points
+            daily.daily_set_max_points = prog.daily_set_max_points
+            updates.update(
+                daily_set_done=daily.daily_set_done,
+                daily_set_total=daily.daily_set_total,
+                daily_set_points=daily.daily_set_points,
+                daily_set_max_points=daily.daily_set_max_points,
+            )
+        self.state_store.update_daily_fields(daily.day, **updates)
+        self._emit_snapshot(
+            total_balance=prog.balance if prog.balance > 0 else self._snapshot.total_balance,
+            daily_set_done=daily.daily_set_done,
+            daily_set_total=daily.daily_set_total,
+            daily_set_points=daily.daily_set_points,
+            daily_set_max_points=daily.daily_set_max_points,
+            more_act_done=daily.more_act_done,
+            more_act_total=daily.more_act_total,
+            more_act_points=daily.more_act_points,
+            more_act_max_points=daily.more_act_max_points,
+        )
+
     def _run_mobile_phase(self, cfg: AppConfig, daily: DailyState):
         client = MobileRewardsClient(
-            self.token_store, self.logger, bypass_proxy=cfg.bypass_proxy
+            self.token_store,
+            self.logger,
+            bypass_proxy=cfg.bypass_proxy,
+            stop_event=self._stop_event,
         )
 
         # If only daily_set/more_activities is enabled and OAuth isn't set up, don't block on OAuth
@@ -546,20 +689,38 @@ class RewardsOrchestrator:
                 daily.mobile_read_count = prog.read_count
                 daily.mobile_read_points = prog.read_points
                 daily.mobile_read_max_points = prog.read_max_points
+                mobile_fields: dict[str, object] = {
+                    "mobile_checkin_done": daily.mobile_checkin_done,
+                    "mobile_read_count": daily.mobile_read_count,
+                    "mobile_read_points": daily.mobile_read_points,
+                    "mobile_read_max_points": daily.mobile_read_max_points,
+                    "more_act_done": prog.more_activities_done_count,
+                    "more_act_total": prog.more_activities_total_count,
+                    "more_act_points": prog.more_activities_points,
+                    "more_act_max_points": prog.more_activities_max_points,
+                }
                 if prog.daily_set_total_count > 0:
                     daily.daily_set_done = prog.daily_set_done_count
                     daily.daily_set_total = prog.daily_set_total_count
                     daily.daily_set_points = prog.daily_set_points
                     daily.daily_set_max_points = prog.daily_set_max_points
+                    mobile_fields.update(
+                        daily_set_done=daily.daily_set_done,
+                        daily_set_total=daily.daily_set_total,
+                        daily_set_points=daily.daily_set_points,
+                        daily_set_max_points=daily.daily_set_max_points,
+                    )
                 daily.more_act_done = prog.more_activities_done_count
                 daily.more_act_total = prog.more_activities_total_count
                 daily.more_act_points = prog.more_activities_points
                 daily.more_act_max_points = prog.more_activities_max_points
                 if prog.pc_points is not None:
                     daily.pc_points = prog.pc_points
+                    mobile_fields["pc_points"] = daily.pc_points
                     if prog.pc_max_points:
                         daily.pc_max_points = prog.pc_max_points
-                self.state_store.save_daily_state(daily)
+                        mobile_fields["pc_max_points"] = daily.pc_max_points
+                self.state_store.update_daily_fields(daily.day, **mobile_fields)
                 self._emit_snapshot(
                     oauth_connected=True,
                     total_balance=prog.balance,
@@ -626,7 +787,7 @@ class RewardsOrchestrator:
 
                         if verified_done:
                             daily.mobile_checkin_done = True
-                            self.state_store.save_daily_state(daily)
+                            self.state_store.update_daily_fields(daily.day, mobile_checkin_done=True)
                             self._emit_snapshot(
                                 mobile_checkin_done=True,
                                 mobile_checkin_streak=verified_streak,
@@ -639,7 +800,7 @@ class RewardsOrchestrator:
                             )
                         else:
                             daily.mobile_checkin_done = False
-                            self.state_store.save_daily_state(daily)
+                            self.state_store.update_daily_fields(daily.day, mobile_checkin_done=False)
                             self._emit_snapshot(mobile_checkin_done=False)
                             self.logger.warning(
                                 "移动端每日签到未生效（接口返回 +%d 分，且服务端确认今日仍未签到），请稍后重试或在必应 App 核实。",
@@ -683,7 +844,6 @@ class RewardsOrchestrator:
                                     offer_id=prog.read_offer_id,
                                     country=prog.country,
                                 )
-                                network_errors = 0
                             except TRANSIENT_HTTP_EXCEPTIONS as exc:
                                 network_errors += 1
                                 self.logger.warning(
@@ -699,7 +859,11 @@ class RewardsOrchestrator:
                                         network_errors = 0
                                         daily.mobile_read_points = fresh.read_points
                                         daily.mobile_read_count = fresh.read_count
-                                        self.state_store.save_daily_state(daily)
+                                        self.state_store.update_daily_fields(
+                                            daily.day,
+                                            mobile_read_count=daily.mobile_read_count,
+                                            mobile_read_points=daily.mobile_read_points,
+                                        )
                                         self._emit_snapshot(
                                             mobile_read_count=daily.mobile_read_count,
                                             mobile_read_max_count=target_reads,
@@ -717,6 +881,7 @@ class RewardsOrchestrator:
                                     break
                                 continue
                             if ok and pts > 0:
+                                network_errors = 0
                                 stagnant_reads = 0
                                 daily.mobile_read_points = min(
                                     daily.mobile_read_max_points, daily.mobile_read_points + pts
@@ -735,7 +900,25 @@ class RewardsOrchestrator:
                                 )
                             else:
                                 # Re-read live server status to check if already credited/capped
-                                fresh = client.get_progress()
+                                try:
+                                    fresh = client.get_progress()
+                                    network_errors = 0
+                                except TRANSIENT_HTTP_EXCEPTIONS as exc:
+                                    network_errors += 1
+                                    self.logger.warning(
+                                        "移动端阅读复查服务端进度超时 (%s) (%d/3)...",
+                                        exc,
+                                        network_errors,
+                                    )
+                                    if network_errors >= 3:
+                                        self.logger.warning(
+                                            "移动端阅读连续 3 次网络超时，先保留当前进度 (%d/%d分) 并继续执行后续 PC/卡片任务。",
+                                            daily.mobile_read_points,
+                                            daily.mobile_read_max_points,
+                                        )
+                                        break
+                                    self._interruptible_sleep(4.0)
+                                    continue
                                 if fresh.read_points > daily.mobile_read_points:
                                     stagnant_reads = 0
                                     daily.mobile_read_points = fresh.read_points
@@ -751,9 +934,24 @@ class RewardsOrchestrator:
                                     if fresh.read_points >= fresh.read_max_points or stagnant_reads >= 3:
                                         daily.mobile_read_points = fresh.read_points
                                         daily.mobile_read_count = fresh.read_count
+                                        self.state_store.update_daily_fields(
+                                            daily.day,
+                                            mobile_read_count=daily.mobile_read_count,
+                                            mobile_read_points=daily.mobile_read_points,
+                                        )
+                                        self._emit_snapshot(
+                                            mobile_read_count=daily.mobile_read_count,
+                                            mobile_read_max_count=target_reads,
+                                            mobile_read_points=daily.mobile_read_points,
+                                            mobile_read_max_points=daily.mobile_read_max_points,
+                                        )
                                         break
 
-                            self.state_store.save_daily_state(daily)
+                            self.state_store.update_daily_fields(
+                                daily.day,
+                                mobile_read_count=daily.mobile_read_count,
+                                mobile_read_points=daily.mobile_read_points,
+                            )
                             self._emit_snapshot(
                                 mobile_read_count=daily.mobile_read_count,
                                 mobile_read_max_count=target_reads,
@@ -865,12 +1063,17 @@ class RewardsOrchestrator:
                 attempted = self._browser.complete_desktop_rewards_tasks(
                     check_cancel=self._check_control
                 )
-                daily.desktop_rewards_done = True
-                self.state_store.save_daily_state(daily)
-                if attempted > 0:
-                    self.logger.info("电脑端 Rewards 应用任务检查完成（共尝试执行 %d 项）。", attempted)
+                page_ok = bool(getattr(self._browser, "last_desktop_rewards_ok", True))
+                if page_ok:
+                    daily.desktop_rewards_done = True
+                    self.state_store.update_daily_fields(daily.day, desktop_rewards_done=True)
+                    self._emit_snapshot(desktop_rewards_done=True)
+                    if attempted > 0:
+                        self.logger.info("电脑端 Rewards 应用任务检查完成（共尝试执行 %d 项）。", attempted)
+                    else:
+                        self.logger.info("电脑端 Rewards 应用今日暂无待做专属任务或日常卡片。")
                 else:
-                    self.logger.info("电脑端 Rewards 应用今日暂无待做专属任务或日常卡片。")
+                    self.logger.warning("电脑端 Rewards 应用页面未能正常加载，本次不标记为已完成，稍后可重试。")
                 break
             except (LoginRequiredError, HumanVerificationRequiredError) as err:
                 self._wait_for_user_intervention(err)
@@ -903,34 +1106,17 @@ class RewardsOrchestrator:
                 self._wait_for_user_intervention(err)
 
         # Re-read updated Daily Set & More Activities progress from DAPI if OAuth connected
-        if self.token_store.exists():
+        if self.token_store.is_valid_stored():
             try:
                 self._interruptible_sleep(2.0)
                 client = MobileRewardsClient(
-                    self.token_store, self.logger, bypass_proxy=cfg.bypass_proxy
+                    self.token_store,
+                    self.logger,
+                    bypass_proxy=cfg.bypass_proxy,
+                    stop_event=self._stop_event,
                 )
                 prog = client.get_progress()
-                if prog.daily_set_total_count > 0:
-                    daily.daily_set_done = prog.daily_set_done_count
-                    daily.daily_set_total = prog.daily_set_total_count
-                    daily.daily_set_points = prog.daily_set_points
-                    daily.daily_set_max_points = prog.daily_set_max_points
-                daily.more_act_done = prog.more_activities_done_count
-                daily.more_act_total = prog.more_activities_total_count
-                daily.more_act_points = prog.more_activities_points
-                daily.more_act_max_points = prog.more_activities_max_points
-                self.state_store.save_daily_state(daily)
-                self._emit_snapshot(
-                    total_balance=prog.balance,
-                    daily_set_done=daily.daily_set_done,
-                    daily_set_total=daily.daily_set_total,
-                    daily_set_points=daily.daily_set_points,
-                    daily_set_max_points=daily.daily_set_max_points,
-                    more_act_done=daily.more_act_done,
-                    more_act_total=daily.more_act_total,
-                    more_act_points=daily.more_act_points,
-                    more_act_max_points=daily.more_act_max_points,
-                )
+                self._sync_card_progress(daily, prog)
                 more_msg = (
                     f" | 更多活动 {daily.more_act_done}/{daily.more_act_total} 项 ({daily.more_act_points}/{daily.more_act_max_points} 分)"
                     if daily.more_act_total > 0
@@ -960,19 +1146,27 @@ class RewardsOrchestrator:
                 except (LoginRequiredError, HumanVerificationRequiredError) as err:
                     self._wait_for_user_intervention(err)
 
-        query_provider = QueryProvider(
-            self.state_store,
-            self.logger,
-            bypass_proxy=cfg.bypass_proxy,
-        )
+        if self._query_provider is None:
+            self._query_provider = QueryProvider(
+                self.state_store,
+                self.logger,
+                bypass_proxy=cfg.bypass_proxy,
+            )
+        else:
+            self._query_provider.bypass_proxy = cfg.bypass_proxy
+        query_provider = self._query_provider
 
         # Read initial real-time PC progress
-        progress = self._safe_fetch_pc_progress(cfg)
+        progress = self._safe_fetch_pc_progress(cfg, daily=daily)
         daily.pc_max_points = progress.max_points
         if progress.verified_from_api:
             daily.pc_points = progress.current_points
         target_points = self._compute_pc_target(cfg, daily, progress.max_points)
-        self.state_store.save_daily_state(daily)
+        self.state_store.update_daily_fields(
+            daily.day,
+            pc_points=daily.pc_points,
+            pc_max_points=daily.pc_max_points,
+        )
         self._emit_snapshot(
             pc_points=daily.pc_points,
             pc_max_points=daily.pc_max_points,
@@ -1015,7 +1209,7 @@ class RewardsOrchestrator:
                     show_cooldown_timer=True,
                 )
                 daily.cooldown_until = 0.0
-                self.state_store.save_daily_state(daily)
+                self.state_store.update_daily_fields(daily.day, cooldown_until=0.0)
 
             query = query_provider.next_query(cfg.custom_keywords)
             before_points = daily.pc_points
@@ -1039,16 +1233,23 @@ class RewardsOrchestrator:
                     self._wait_for_user_intervention(err)
 
             self.state_store.record_query(query)
+            if hasattr(query_provider, "mark_used"):
+                query_provider.mark_used(query)
             daily.pc_searches_done += 1
             batch_counter += 1
 
-            # Brief settle wait, then prefer zero-request SERP DOM balance check to avoid frequent mobile API polling
+            # Brief settle wait, then prefer zero-request SERP DOM balance check when delta matches exact single search
             self._interruptible_sleep(random.uniform(2.0, 3.5))
             dom_balance = self._browser.read_serp_balance() if hasattr(self._browser, "read_serp_balance") else None
             used_dom_fast_path = False
+            dom_delta = (
+                dom_balance - last_known_balance
+                if (dom_balance is not None and last_known_balance > 0)
+                else 0
+            )
 
-            if dom_balance is not None and last_known_balance > 0 and dom_balance > last_known_balance:
-                delta = min(cfg.pc_points_per_search, dom_balance - last_known_balance)
+            if dom_delta == cfg.pc_points_per_search:
+                delta = dom_delta
                 last_known_balance = dom_balance
                 daily.pc_points = min(daily.pc_max_points, daily.pc_points + delta)
                 stagnant_count = 0
@@ -1063,15 +1264,18 @@ class RewardsOrchestrator:
                 )
                 # Confirm exact server PC cap once when we appear to have reached target
                 if daily.pc_points >= target_points:
-                    progress = self._safe_fetch_pc_progress(cfg)
+                    progress = self._safe_fetch_pc_progress(cfg, daily=daily)
                     if progress.verified_from_api:
                         daily.pc_points = progress.current_points
                         daily.pc_max_points = progress.max_points
+                        target_points = self._compute_pc_target(cfg, daily, daily.pc_max_points)
                         if progress.available_points > 0:
                             last_known_balance = progress.available_points
             else:
-                progress = self._safe_fetch_pc_progress(cfg)
+                # Re-sync from server when DOM didn't change OR jumped by more than 1 search (parallel search / delayed bonus)
+                progress = self._safe_fetch_pc_progress(cfg, daily=daily)
                 daily.pc_max_points = progress.max_points
+                target_points = self._compute_pc_target(cfg, daily, daily.pc_max_points)
                 if progress.available_points > 0:
                     last_known_balance = progress.available_points
 
@@ -1107,7 +1311,12 @@ class RewardsOrchestrator:
                         target_points,
                     )
 
-            self.state_store.save_daily_state(daily)
+            self.state_store.update_daily_fields(
+                daily.day,
+                pc_points=daily.pc_points,
+                pc_max_points=daily.pc_max_points,
+                pc_searches_done=daily.pc_searches_done,
+            )
             self._emit_snapshot(
                 total_balance=last_known_balance if last_known_balance > 0 else self._snapshot.total_balance,
                 pc_points=daily.pc_points,
@@ -1151,7 +1360,7 @@ class RewardsOrchestrator:
                     cfg.cooldown_min_minutes * 60, cfg.cooldown_max_minutes * 60
                 )
                 daily.cooldown_until = time.time() + sleep_seconds
-                self.state_store.save_daily_state(daily)
+                self.state_store.update_daily_fields(daily.day, cooldown_until=daily.cooldown_until)
                 self.logger.info(
                     "%s：自动休眠 %.1f 分钟（配置区间 %d–%d 分钟）...",
                     cooldown_reason,
@@ -1166,7 +1375,7 @@ class RewardsOrchestrator:
                     show_cooldown_timer=True,
                 )
                 daily.cooldown_until = 0.0
-                self.state_store.save_daily_state(daily)
+                self.state_store.update_daily_fields(daily.day, cooldown_until=0.0)
                 stagnant_count = 0
                 batch_counter = 0
             else:
@@ -1177,14 +1386,19 @@ class RewardsOrchestrator:
                 )
                 self._interruptible_sleep(delay)
 
-    def _safe_fetch_pc_progress(self, cfg: AppConfig):
+    def _safe_fetch_pc_progress(self, cfg: AppConfig, daily: DailyState | None = None):
         # Prefer DAPI /dapi/me when OAuth token is available (fast, exact CN PC progress)
-        if self.token_store.exists():
+        if self.token_store.is_valid_stored():
             try:
                 client = MobileRewardsClient(
-                    self.token_store, self.logger, bypass_proxy=cfg.bypass_proxy
+                    self.token_store,
+                    self.logger,
+                    bypass_proxy=cfg.bypass_proxy,
+                    stop_event=self._stop_event,
                 )
                 prog = client.get_progress()
+                if daily is not None:
+                    self._sync_card_progress(daily, prog)
                 if prog.pc_points is not None:
                     return PcPointsProgress(
                         current_points=prog.pc_points,

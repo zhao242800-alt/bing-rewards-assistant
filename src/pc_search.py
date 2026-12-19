@@ -141,8 +141,14 @@ _MINIMIZED_SAME_TAB_GUARD_JS = """
                 if (window.__brAllowPopups && origOpen) {
                     return origOpen(url, target, features);
                 }
-                if (url && typeof url === 'string' && !isBlockedUrl(url)) {
-                    window.location.href = url;
+                if (url && typeof url === 'string') {
+                    const low = url.trim().toLowerCase();
+                    if (!low || low === '#' || low.startsWith('about:') || low.startsWith('javascript:')) {
+                        return window;
+                    }
+                    if (!isBlockedUrl(url)) {
+                        window.location.href = url;
+                    }
                 }
                 return window;
             };
@@ -414,6 +420,28 @@ def prune_edge_profile_cache(profile_dir: Path) -> int:
                 shutil.rmtree(target, ignore_errors=True)
         except OSError:
             continue
+    # Also prune third-party news/ad IndexedDB folders while keeping Microsoft/Bing login origins intact
+    idb_dir = profile_dir / "Default" / "IndexedDB"
+    if idb_dir.is_dir():
+        _KEEP_IDB_TOKENS = ("bing.com", "microsoft.com", "live.com", "msn.com", "microsoftonline.com")
+        for child in idb_dir.iterdir():
+            name_low = child.name.lower()
+            if any(tok in name_low for tok in _KEEP_IDB_TOKENS):
+                continue
+            try:
+                if child.is_file():
+                    removed_bytes += child.stat().st_size
+                    child.unlink(missing_ok=True)
+                elif child.is_dir():
+                    for f in child.rglob("*"):
+                        if f.is_file():
+                            try:
+                                removed_bytes += f.stat().st_size
+                            except OSError:
+                                pass
+                    shutil.rmtree(child, ignore_errors=True)
+            except OSError:
+                continue
     return removed_bytes
 
 
@@ -441,6 +469,7 @@ class EdgeBrowserSession:
         self._minimized_enforced: bool = False
         self._watchdog_stop = threading.Event()
         self._watchdog_thread: threading.Thread | None = None
+        self.last_desktop_rewards_ok: bool = True
 
     def _cdp_http_url(self, path: str) -> str:
         return f"http://127.0.0.1:{self._debug_port}{path}"
@@ -486,7 +515,7 @@ class EdgeBrowserSession:
             except Exception as exc:
                 self.logger.debug("后台新建标签页失败，回退常规创建: %s", exc)
 
-        encoded = urllib.parse.quote(url, safe=":/?&=%+#-_.~")
+        encoded = urllib.parse.quote(url, safe=":/?&=%+-_.~")
         # Edge/Chromium >= 111 accepts PUT /json/new?url
         resp = http_request("PUT", self._cdp_http_url(f"/json/new?{encoded}"), timeout=8.0, bypass_proxy=True)
         if resp.status_code != 200:
@@ -588,6 +617,8 @@ class EdgeBrowserSession:
         while time.monotonic() < deadline:
             if self._proc.poll() is not None:
                 self._stop_minimized_watchdog()
+                self._proc = None
+                self._debug_port = 0
                 raise RuntimeError(
                     "专属 Edge 进程启动后立即退出（可能同一专属 Profile 已被另一个窗口占用）。"
                 )
@@ -619,10 +650,23 @@ class EdgeBrowserSession:
         self._watchdog_stop.clear()
 
         def _watch() -> None:
-            user32 = ctypes.windll.user32
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            enum_proc_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+            user32.EnumWindows.argtypes = [enum_proc_type, wintypes.LPARAM]
+            user32.EnumWindows.restype = wintypes.BOOL
+            user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+            user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+            user32.IsWindowVisible.argtypes = [wintypes.HWND]
+            user32.IsWindowVisible.restype = wintypes.BOOL
+            user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+            user32.GetWindowLongW.restype = wintypes.LONG
+            user32.IsIconic.argtypes = [wintypes.HWND]
+            user32.IsIconic.restype = wintypes.BOOL
+            user32.ShowWindowAsync.argtypes = [wintypes.HWND, ctypes.c_int]
+            user32.ShowWindowAsync.restype = wintypes.BOOL
             ws_caption = 0x00C00000
 
-            @ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+            @enum_proc_type
             def _enum_cb(hwnd: int, _lparam: int) -> bool:
                 if not self._minimized_enforced or self._proc is None:
                     return True
@@ -645,7 +689,7 @@ class EdgeBrowserSession:
                         user32.EnumWindows(_enum_cb, 0)
                     except Exception:
                         pass
-                self._watchdog_stop.wait(0.05)
+                self._watchdog_stop.wait(0.20)
 
         self._watchdog_thread = threading.Thread(
             target=_watch, name="EdgeMinWatchdog", daemon=True
@@ -849,7 +893,10 @@ class EdgeBrowserSession:
                 """
                 (() => {
                     const hasNormalBing = Boolean(
-                        document.querySelector('#b_results') || document.querySelector('#sb_form_q')
+                        document.querySelector('#b_results')
+                        || document.querySelector('#sb_form_q')
+                        || document.querySelector('.promo_cont')
+                        || (location.hostname.endsWith('rewards.bing.com') && document.querySelector('main, a[href*="/earn"]'))
                     );
                     const hasCaptchaWidget = Boolean(
                         document.querySelector('#b_captcha, iframe[src*="captcha"], iframe[src*="turnstile"], iframe[src*="hcaptcha"]')
@@ -934,7 +981,7 @@ class EdgeBrowserSession:
                 )
                 or ""
             )
-            if not id_name:
+            if not id_name or id_name.lower() in ("登录", "sign in", "sign up", "注册"):
                 raise LoginRequiredError(
                     "检测到专属 Edge 中尚未登录微软账号。请在已打开的 Edge 窗口右上角登录必应后，点击“继续执行”。"
                 )
@@ -1191,7 +1238,7 @@ class EdgeBrowserSession:
                 if stray:
                     self._dwell_and_close_tabs(stray, check_cancel)
                     before_ids.update(t.get("id") for t in stray)
-            time.sleep(min(0.25, max(0.05, end - time.monotonic())))
+            time.sleep(min(0.6, max(0.05, end - time.monotonic())))
 
         after_targets = self._list_page_targets()
         new_targets = [t for t in after_targets if t.get("id") not in before_ids]
@@ -1522,9 +1569,27 @@ class EdgeBrowserSession:
                 targetLink = uncompPromos[0].querySelector('a[href]');
             }}
 
-            // Legacy rewards.bing.com fallback
+            // Legacy rewards.bing.com fallback (avoid CSS selector injection on special chars)
             if (!targetLink && offerId) {{
-                targetLink = document.querySelector(`a[data-bi-id*="${{offerId}}"], [data-bi-id*="${{offerId}}"] a, a[href*="${{offerId}}"]`);
+                for (const a of document.querySelectorAll('a[href], a[data-bi-id]')) {{
+                    const bi = a.getAttribute('data-bi-id') || '';
+                    const href = a.href || '';
+                    if (bi.includes(offerId) || href.includes(offerId)) {{
+                        targetLink = a;
+                        break;
+                    }}
+                }}
+                if (!targetLink) {{
+                    for (const el of document.querySelectorAll('[data-bi-id]')) {{
+                        if ((el.getAttribute('data-bi-id') || '').includes(offerId)) {{
+                            const innerA = el.querySelector('a[href]');
+                            if (innerA) {{
+                                targetLink = innerA;
+                                break;
+                            }}
+                        }}
+                    }}
+                }}
             }}
         """
         stay_same_tab = self.config.edge_window_mode == "minimized"
@@ -1577,6 +1642,53 @@ class EdgeBrowserSession:
         )
         return True
 
+    def _apply_desktop_app_headers(self, target_page: CDPPageClient, orig_ua: str) -> None:
+        if orig_ua and DESKTOP_APP_UA_SUFFIX not in orig_ua:
+            try:
+                target_page.send(
+                    "Emulation.setUserAgentOverride",
+                    {"userAgent": f"{orig_ua} {DESKTOP_APP_UA_SUFFIX}"},
+                    timeout=5.0,
+                )
+            except Exception as exc:
+                self.logger.debug("设置桌面端 Rewards User-Agent 失败: %s", exc)
+        try:
+            target_page.send(
+                "Network.setExtraHTTPHeaders",
+                {"headers": {"X-Rewards-Source": DESKTOP_APP_SOURCE_HEADER}},
+                timeout=5.0,
+            )
+        except Exception as exc:
+            self.logger.debug("设置 X-Rewards-Source 请求头失败: %s", exc)
+
+    def _wait_for_desktop_earn_ready(
+        self,
+        page: CDPPageClient,
+        timeout: float = 10.0,
+        check_cancel: Callable[[], None] | None = None,
+    ) -> bool:
+        """Poll until /earn React SPA renders offer cards or main content."""
+        js_ready = """
+        (() => {
+            const hasCards = Boolean(
+                document.querySelector('a[href*="/earn/quest/"], [role="link"][href], main a[href]')
+            );
+            const bodyLen = ((document.body && document.body.innerText) || '').trim().length;
+            return hasCards || bodyLen > 120;
+        })()
+        """
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if check_cancel:
+                check_cancel()
+            try:
+                if page.evaluate(js_ready, timeout=4.0):
+                    return True
+            except Exception:
+                pass
+            time.sleep(0.35)
+        return False
+
     def complete_desktop_rewards_tasks(
         self,
         check_cancel: Callable[[], None] | None = None,
@@ -1586,6 +1698,7 @@ class EdgeBrowserSession:
         if check_cancel:
             check_cancel()
         self._ensure_minimized_if_needed()
+        self.last_desktop_rewards_ok = False
 
         orig_ua = ""
         try:
@@ -1595,42 +1708,43 @@ class EdgeBrowserSession:
 
         attempted = 0
         try:
-            if orig_ua and DESKTOP_APP_UA_SUFFIX not in orig_ua:
-                try:
-                    page.send(
-                        "Emulation.setUserAgentOverride",
-                        {"userAgent": f"{orig_ua} {DESKTOP_APP_UA_SUFFIX}"},
-                        timeout=5.0,
-                    )
-                except Exception as exc:
-                    self.logger.debug("设置桌面端 Rewards User-Agent 失败: %s", exc)
-            try:
-                page.send(
-                    "Network.setExtraHTTPHeaders",
-                    {"headers": {"X-Rewards-Source": DESKTOP_APP_SOURCE_HEADER}},
-                    timeout=5.0,
-                )
-            except Exception as exc:
-                self.logger.debug("设置 X-Rewards-Source 请求头失败: %s", exc)
+            self._apply_desktop_app_headers(page, orig_ua)
 
             page.navigate(REWARDS_EARN_URL, wait_ready_timeout=25.0)
-            self._sleep_checked(random.uniform(2.5, 3.8), check_cancel)
+            hydrated = self._wait_for_desktop_earn_ready(page, timeout=10.0, check_cancel=check_cancel)
+            self._sleep_checked(random.uniform(1.2, 2.2), check_cancel)
             self.check_page_health(page)
 
-            quests, earn_cards = self._discover_desktop_earn_items(page)
+            if not hydrated:
+                self.logger.warning("电脑端 Rewards /earn 页面未在预期时间内完成渲染，暂不标记已完成。")
+                return 0
+
+            quests, earn_cards, discover_ok = self._discover_desktop_earn_items(page)
+            if not discover_ok:
+                self.logger.warning("扫描电脑端 Rewards 任务列表异常，暂不标记已完成。")
+                return 0
+
             if quests:
                 self.logger.info("检测到 %d 个未完成的电脑端 Rewards 系列任务，开始逐项检查...", len(quests))
             for q in quests:
                 if check_cancel:
                     check_cancel()
-                attempted += self._complete_desktop_quest_page(page, q, check_cancel)
+                attempted += self._complete_desktop_quest_page(page, q, check_cancel, orig_ua=orig_ua)
+
+            if quests:
+                # Re-discover earn cards after quests so completed items or refreshed tokens stay accurate
+                page.navigate(REWARDS_EARN_URL, wait_ready_timeout=25.0)
+                self._wait_for_desktop_earn_ready(page, timeout=10.0, check_cancel=check_cancel)
+                self._sleep_checked(random.uniform(1.2, 2.0), check_cancel)
+                _, fresh_cards, fresh_ok = self._discover_desktop_earn_items(page)
+                if fresh_ok:
+                    earn_cards = fresh_cards
 
             if earn_cards:
-                if quests:
-                    page.navigate(REWARDS_EARN_URL, wait_ready_timeout=25.0)
-                    self._sleep_checked(random.uniform(2.0, 3.0), check_cancel)
                 self.logger.info("检测到 %d 项桌面端积分赚取页未完成活动卡片，开始执行...", len(earn_cards))
-                attempted += self._complete_desktop_earn_cards(page, earn_cards, check_cancel)
+                attempted += self._complete_desktop_earn_cards(page, earn_cards, check_cancel, orig_ua=orig_ua)
+
+            self.last_desktop_rewards_ok = True
         finally:
             try:
                 if not page.is_closed:
@@ -1649,7 +1763,9 @@ class EdgeBrowserSession:
         return attempted
 
     @staticmethod
-    def _discover_desktop_earn_items(page: CDPPageClient) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+    def _discover_desktop_earn_items(
+        page: CDPPageClient,
+    ) -> tuple[list[dict[str, str]], list[dict[str, str]], bool]:
         js = r"""
         (() => {
             const quests = [];
@@ -1676,6 +1792,16 @@ class EdgeBrowserSession:
                     'xbox.com', 'go.microsoft.com'
                 ].some(p => low.includes(p));
             };
+            const hasPointBadge = (el, text) => {
+                if (el.querySelector('[class*="point" i], [class*="coin" i], [aria-label*="分"], [aria-label*="point" i]')) {
+                    return true;
+                }
+                if (/(?:\+\s*\d{1,3}|\d{1,3}\s*分|\d{1,3}\s*pts?)(?:\s|$)/i.test(text)) {
+                    return true;
+                }
+                const lines = (el.innerText || '').split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+                return lines.some(ln => /^\+?\d{1,3}(?:\s*分)?$/.test(ln));
+            };
             for (const a of document.querySelectorAll('a[href], [role="link"][href]')) {
                 const href = a.getAttribute('href') || a.href || '';
                 const absHref = a.href || href;
@@ -1690,8 +1816,7 @@ class EdgeBrowserSession:
                 const text = (a.innerText || '').replace(/\s+/g, ' ').trim();
                 if (!text || text.includes('已完成')) continue;
                 if (a.querySelector('[class*="Success"]')) continue;
-                const hasPointNum = /(?:^|\s)\d{1,3}(?:\s*分)?(?:\s|$)/.test(text);
-                if (!hasPointNum) continue;
+                if (!hasPointBadge(a, text)) continue;
                 const key = text.slice(0, 40) + '|' + absHref.slice(0, 120);
                 if (seenCards.has(key)) continue;
                 seenCards.add(key);
@@ -1703,23 +1828,26 @@ class EdgeBrowserSession:
         try:
             res = page.evaluate(js, timeout=8.0)
             if isinstance(res, dict):
-                return list(res.get("quests") or []), list(res.get("earnCards") or [])
+                return list(res.get("quests") or []), list(res.get("earnCards") or []), True
         except Exception:
             pass
-        return [], []
+        return [], [], False
 
     def _complete_desktop_quest_page(
         self,
         page: CDPPageClient,
         quest: dict[str, str],
         check_cancel: Callable[[], None] | None,
+        *,
+        orig_ua: str = "",
     ) -> int:
         qurl = quest.get("href", "")
         if not qurl:
             return 0
         self.logger.info("打开电脑端系列任务页：%s", quest.get("title", qurl))
         page.navigate(qurl, wait_ready_timeout=25.0)
-        self._sleep_checked(random.uniform(2.5, 3.5), check_cancel)
+        self._wait_for_desktop_earn_ready(page, timeout=8.0, check_cancel=check_cancel)
+        self._sleep_checked(random.uniform(1.2, 2.2), check_cancel)
 
         js_list_actions = r"""
         (() => {
@@ -1813,12 +1941,14 @@ class EdgeBrowserSession:
                 fallback_url=href,
                 stay_same_tab=stay_same_tab,
                 check_cancel=check_cancel,
+                orig_ua=orig_ua,
             ):
                 attempted += 1
             if not page.get_url().startswith(qurl):
                 try:
                     page.navigate(qurl, wait_ready_timeout=25.0)
-                    self._sleep_checked(random.uniform(2.0, 3.0), check_cancel)
+                    self._wait_for_desktop_earn_ready(page, timeout=8.0, check_cancel=check_cancel)
+                    self._sleep_checked(random.uniform(1.2, 2.0), check_cancel)
                 except Exception:
                     break
         return attempted
@@ -1828,6 +1958,8 @@ class EdgeBrowserSession:
         page: CDPPageClient,
         cards: list[dict[str, str]],
         check_cancel: Callable[[], None] | None,
+        *,
+        orig_ua: str = "",
     ) -> int:
         attempted = 0
         stay_same_tab = self.config.edge_window_mode == "minimized"
@@ -1872,12 +2004,14 @@ class EdgeBrowserSession:
                 fallback_url=href,
                 stay_same_tab=stay_same_tab,
                 check_cancel=check_cancel,
+                orig_ua=orig_ua,
             ):
                 attempted += 1
             if idx < len(cards):
                 try:
                     page.navigate(REWARDS_EARN_URL, wait_ready_timeout=25.0)
-                    self._sleep_checked(random.uniform(2.0, 3.0), check_cancel)
+                    self._wait_for_desktop_earn_ready(page, timeout=8.0, check_cancel=check_cancel)
+                    self._sleep_checked(random.uniform(1.2, 2.0), check_cancel)
                 except Exception:
                     break
         return attempted
@@ -1891,6 +2025,7 @@ class EdgeBrowserSession:
         fallback_url: str,
         stay_same_tab: bool,
         check_cancel: Callable[[], None] | None,
+        orig_ua: str = "",
     ) -> bool:
         before_ids = {t.get("id") for t in self._list_page_targets()}
         before_url = page.get_url()
@@ -1922,9 +2057,10 @@ class EdgeBrowserSession:
             return True
 
         if fallback_url and "rnoreward=1" not in fallback_url.lower():
-            tab = self._open_new_tab(fallback_url)
+            tab = self._open_new_tab("about:blank")
             try:
-                tab.wait_dom_ready(timeout=20.0)
+                self._apply_desktop_app_headers(tab, orig_ua)
+                tab.navigate(fallback_url, wait_ready_timeout=20.0)
                 self._sleep_checked(random.uniform(4.0, 6.0), check_cancel)
                 return True
             except TaskCancelledError:

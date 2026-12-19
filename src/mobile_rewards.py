@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
+import threading
 import time
 import urllib.parse
 import uuid
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime
 from typing import Any
 
 from .exceptions import OAuthRequiredError
@@ -21,22 +23,21 @@ MOBILE_OAUTH_REDIRECT_URI = "https://login.live.com/oauth20_desktop.srf"
 MOBILE_OAUTH_AUTHORIZE_URL = "https://login.live.com/oauth20_authorize.srf"
 MOBILE_OAUTH_TOKEN_URL = "https://login.live.com/oauth20_token.srf"
 
-DAPI_ME_URL = "https://prod.rewardsplatform.microsoft.com/dapi/me?channel=SAAndroid&options=639"
-DAPI_ACTIVITIES_URL = "https://prod.rewardsplatform.microsoft.com/dapi/me/activities"
-
-DEFAULT_APP_ID = "SAAndroid/31.4.2110003555"
+# Unified single-device mobile profile (SAIOS) across /dapi/me, check-in, and read-to-earn
+# Avoids switching OS/client fingerprints (iPadOS vs Android) within seconds on the same account.
+DEFAULT_MOBILE_CHANNEL = "SAIOS"
+DEFAULT_APP_ID = "SAIOS/33.4.440603001"
 DEFAULT_MOBILE_UA = (
-    "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/131.0.6778.135 Mobile Safari/537.36 "
-    "BingSapphire/31.4.2110003555"
-)
-CHECKIN_CHANNEL = "SAIOS"
-CHECKIN_APP_ID = "SAIOS/33.4.440603001"
-CHECKIN_MOBILE_UA = (
     "Mozilla/5.0 (iPad; CPU iPad OS 26_5 like Mac OS X) "
     "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.5 "
     "Mobile/15E148 Safari/605.1.15 BingSapphire/33.4.440603001"
 )
+CHECKIN_CHANNEL = DEFAULT_MOBILE_CHANNEL
+CHECKIN_APP_ID = DEFAULT_APP_ID
+CHECKIN_MOBILE_UA = DEFAULT_MOBILE_UA
+
+DAPI_ME_URL = f"https://prod.rewardsplatform.microsoft.com/dapi/me?channel={DEFAULT_MOBILE_CHANNEL}&options=639"
+DAPI_ACTIVITIES_URL = "https://prod.rewardsplatform.microsoft.com/dapi/me/activities"
 DEFAULT_READ_OFFER_ID = "ENUS_readarticle3_30points"
 
 
@@ -163,6 +164,28 @@ class MobileProgress:
         return sum(c.max_points for c in self.more_activity_cards)
 
 
+def _is_activity_on_local_day(ts: str, today_iso: str) -> bool:
+    """Compare a DAPI ISO-8601 timestamp (typically UTC) against a local YYYY-MM-DD date."""
+    if not ts:
+        return False
+    try:
+        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+        if dt.tzinfo is not None:
+            return dt.astimezone().date().isoformat() == today_iso
+        return dt.date().isoformat() == today_iso
+    except ValueError:
+        return ts.startswith(today_iso)
+
+
+def _safe_parse_json(resp: HttpResponse, context: str, *, allow_empty: bool = False) -> Any:
+    if allow_empty and not resp.text.strip():
+        return {}
+    try:
+        return resp.json()
+    except (ValueError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"{context} 返回非 JSON 响应 (HTTP {resp.status_code}): {resp.text[:160]}") from exc
+
+
 def parse_dapi_me_progress(
     payload: dict[str, Any],
     today_yyyymmdd: str | None = None,
@@ -204,7 +227,7 @@ def parse_dapi_me_progress(
                 continue
             if act.get("type") == 103 and int(act.get("p", 0) or 0) > 0:
                 ts = str(act.get("t", ""))
-                if ts.startswith(today_iso):
+                if _is_activity_on_local_day(ts, today_iso):
                     progress.checkin_done = True
                     progress.checkin_points_today = int(act.get("p", 0) or 0)
                     break
@@ -355,10 +378,12 @@ class MobileRewardsClient:
         token_store: TokenStore,
         logger: logging.Logger,
         bypass_proxy: bool = True,
+        stop_event: threading.Event | None = None,
     ) -> None:
         self.token_store = token_store
         self.logger = logger
         self.bypass_proxy = bypass_proxy
+        self.stop_event = stop_event
 
     def _request(self, method: str, url: str, **kwargs: Any) -> HttpResponse:
         json_body = kwargs.pop("json", None)
@@ -372,6 +397,7 @@ class MobileRewardsClient:
             bypass_proxy=self.bypass_proxy,
             retries=kwargs.get("retries", 2),
             retry_delay=kwargs.get("retry_delay", 2.0),
+            stop_event=self.stop_event,
         )
 
     def has_token(self) -> bool:
@@ -396,7 +422,9 @@ class MobileRewardsClient:
         if resp.status_code != 200:
             raise OAuthRequiredError(f"OAuth 换取令牌失败 (HTTP {resp.status_code}): {resp.text[:200]}")
 
-        body = resp.json()
+        body = _safe_parse_json(resp, "OAuth 换取令牌")
+        if not isinstance(body, dict):
+            raise OAuthRequiredError("OAuth 响应格式无效。")
         access_token = str(body.get("access_token", ""))
         refresh_token = str(body.get("refresh_token", ""))
         expires_in = int(body.get("expires_in", 3600) or 3600)
@@ -431,7 +459,9 @@ class MobileRewardsClient:
         if resp.status_code != 200:
             raise OAuthRequiredError(f"移动端 OAuth 刷新令牌失败 (HTTP {resp.status_code})，请重新授权。")
 
-        body = resp.json()
+        body = _safe_parse_json(resp, "OAuth 刷新令牌")
+        if not isinstance(body, dict):
+            raise OAuthRequiredError("移动端 OAuth 刷新响应格式无效，请重新授权。")
         access_token = str(body.get("access_token", ""))
         refresh_token = str(body.get("refresh_token", "") or current.refresh_token)
         expires_in = int(body.get("expires_in", 3600) or 3600)
@@ -494,7 +524,8 @@ class MobileRewardsClient:
         if resp.status_code != 200:
             raise RuntimeError(f"查询移动端积分状态失败 (HTTP {resp.status_code}): {resp.text[:200]}")
 
-        return parse_dapi_me_progress(resp.json())
+        parsed = _safe_parse_json(resp, "查询移动端积分状态")
+        return parse_dapi_me_progress(parsed if isinstance(parsed, dict) else {})
 
     def _dapi_post_with_retry(
         self,
@@ -532,9 +563,6 @@ class MobileRewardsClient:
         """Submit daily check-in activity (type=103). Returns (success, points_awarded)."""
         # Microsoft Rewards backend expects channel + X-Rewards-PartnerId + X-Rewards-Flights for type=103
         checkin_headers = {
-            "User-Agent": CHECKIN_MOBILE_UA,
-            "X-Rewards-AppId": CHECKIN_APP_ID,
-            "X-Rewards-PartnerId": "startapp",
             "X-Rewards-Flights": "rwgobig",
         }
         payload = {
@@ -556,7 +584,7 @@ class MobileRewardsClient:
             self.logger.warning("移动端签到接口返回 HTTP %d: %s", resp.status_code, resp.text[:200])
             return False, 0
 
-        data = resp.json() if resp.text else {}
+        data = _safe_parse_json(resp, "移动端签到", allow_empty=True)
         body = data.get("response", data) if isinstance(data, dict) else {}
         activity = body.get("activity") if isinstance(body, dict) else None
         awarded = int(activity.get("p", 0) or 0) if isinstance(activity, dict) else 0
@@ -568,7 +596,7 @@ class MobileRewardsClient:
         country: str = "CN",
     ) -> tuple[bool, int]:
         """Submit one read-to-earn article activity (type=101). Returns (success, points_awarded)."""
-        # Match real Bing Android App 64-hex activity id format for type=101
+        # Match Bing Mobile App 64-hex activity id format for type=101 (using same unified SAIOS headers)
         activity_id = hashlib.sha256(uuid.uuid4().bytes).hexdigest()
         payload = {
             "amount": 1,
@@ -586,7 +614,8 @@ class MobileRewardsClient:
             self.logger.warning("移动端阅读接口返回 HTTP %d: %s", resp.status_code, resp.text[:200])
             return False, 0
 
-        data = resp.json() if resp.text else {}
+        data = _safe_parse_json(resp, "移动端阅读", allow_empty=True)
         body = data.get("response", data) if isinstance(data, dict) else {}
-        awarded = int(body.get("activity", {}).get("p", 0) or 0)
+        activity = body.get("activity") if isinstance(body, dict) else None
+        awarded = int(activity.get("p", 0) or 0) if isinstance(activity, dict) else 0
         return True, awarded

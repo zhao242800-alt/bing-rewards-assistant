@@ -8,6 +8,7 @@ import json
 import os
 import socket
 import struct
+import threading
 import time
 import urllib.parse
 from typing import Any
@@ -79,9 +80,17 @@ class LocalWebSocket:
         if not accept_ok:
             raise CDPError("Invalid Sec-WebSocket-Accept header")
 
-    def _read_exact(self, n: int) -> bytes:
+    def _read_exact(self, n: int, deadline: float | None = None) -> bytes:
         while len(self._buf) < n:
-            chunk = self._sock.recv(max(4096, n - len(self._buf)))
+            if deadline is not None:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise TimeoutError("WebSocket read timed out")
+                self._sock.settimeout(rem)
+            try:
+                chunk = self._sock.recv(max(4096, n - len(self._buf)))
+            except (TimeoutError, socket.timeout) as exc:
+                raise TimeoutError("WebSocket read timed out") from exc
             if not chunk:
                 self._closed = True
                 raise CDPError("WebSocket connection closed by peer")
@@ -90,8 +99,8 @@ class LocalWebSocket:
         del self._buf[:n]
         return out
 
-    def _send_frame(self, opcode: int, payload: bytes) -> None:
-        if self._closed:
+    def _send_frame(self, opcode: int, payload: bytes, *, allow_closing: bool = False) -> None:
+        if self._closed and not allow_closing:
             raise CDPError("WebSocket is closed")
         header = bytearray()
         header.append(0x80 | (opcode & 0x0F))
@@ -114,46 +123,59 @@ class LocalWebSocket:
         self._send_frame(0x1, text.encode("utf-8"))
 
     def recv_text(self, timeout: float = 20.0) -> str:
-        self._sock.settimeout(timeout)
+        deadline = time.monotonic() + max(0.01, timeout)
         fragments: list[bytes] = []
-        while True:
-            b1, b2 = self._read_exact(2)
-            fin = bool(b1 & 0x80)
-            opcode = b1 & 0x0F
-            masked = bool(b2 & 0x80)
-            length = b2 & 0x7F
+        in_frame = False
+        try:
+            while True:
+                b1, b2 = self._read_exact(2, deadline=deadline)
+                in_frame = True
+                fin = bool(b1 & 0x80)
+                opcode = b1 & 0x0F
+                masked = bool(b2 & 0x80)
+                length = b2 & 0x7F
 
-            if length == 126:
-                length = struct.unpack("!H", self._read_exact(2))[0]
-            elif length == 127:
-                length = struct.unpack("!Q", self._read_exact(8))[0]
+                if length == 126:
+                    length = struct.unpack("!H", self._read_exact(2, deadline=deadline))[0]
+                elif length == 127:
+                    length = struct.unpack("!Q", self._read_exact(8, deadline=deadline))[0]
 
-            mask_key = self._read_exact(4) if masked else b""
-            payload = self._read_exact(length)
-            if masked:
-                payload = bytes(b ^ mask_key[i & 3] for i, b in enumerate(payload))
+                mask_key = self._read_exact(4, deadline=deadline) if masked else b""
+                payload = self._read_exact(length, deadline=deadline)
+                in_frame = False
+                if masked:
+                    payload = bytes(b ^ mask_key[i & 3] for i, b in enumerate(payload))
 
-            if opcode == 0x8:  # CLOSE
+                if opcode == 0x8:  # CLOSE
+                    self._closed = True
+                    raise CDPError("WebSocket closed by browser")
+                if opcode == 0x9:  # PING -> PONG
+                    self._send_frame(0xA, payload)
+                    continue
+                if opcode == 0xA:  # PONG
+                    continue
+
+                fragments.append(payload)
+                if fin:
+                    return b"".join(fragments).decode("utf-8", errors="replace")
+        except TimeoutError:
+            if in_frame or fragments:
+                # Stream header/fragments partially consumed; mark closed to prevent frame desync
                 self._closed = True
-                raise CDPError("WebSocket closed by browser")
-            if opcode == 0x9:  # PING -> PONG
-                self._send_frame(0xA, payload)
-                continue
-            if opcode == 0xA:  # PONG
-                continue
-
-            fragments.append(payload)
-            if fin:
-                return b"".join(fragments).decode("utf-8", errors="replace")
+                try:
+                    self._sock.close()
+                except Exception:
+                    pass
+            raise
 
     def close(self) -> None:
         if self._closed:
             return
-        self._closed = True
         try:
-            self._send_frame(0x8, b"")
+            self._send_frame(0x8, b"", allow_closing=True)
         except Exception:
             pass
+        self._closed = True
         try:
             self._sock.close()
         except Exception:
@@ -167,6 +189,7 @@ class CDPPageClient:
         self.ws_url = ws_url
         self.target_id = target_id
         self._ws = LocalWebSocket(ws_url, timeout=timeout)
+        self._lock = threading.RLock()
         self._next_id = 1
         self._closed = False
         self._mouse_x: float = 320.0
@@ -174,7 +197,7 @@ class CDPPageClient:
 
     @property
     def is_closed(self) -> bool:
-        return self._closed
+        return self._closed or self._ws._closed
 
     def send(
         self,
@@ -182,28 +205,28 @@ class CDPPageClient:
         params: dict[str, Any] | None = None,
         timeout: float = 20.0,
     ) -> dict[str, Any]:
-        if self._closed:
-            raise CDPError("CDP session is closed")
-        req_id = self._next_id
-        self._next_id += 1
-        payload = {"id": req_id, "method": method, "params": params or {}}
-        self._ws.send_text(json.dumps(payload, ensure_ascii=False))
+        with self._lock:
+            if self.is_closed:
+                raise CDPError("CDP session is closed")
+            req_id = self._next_id
+            self._next_id += 1
+            payload = {"id": req_id, "method": method, "params": params or {}}
+            self._ws.send_text(json.dumps(payload, ensure_ascii=False))
 
-        deadline = time.monotonic() + timeout
-        while True:
-            rem = deadline - time.monotonic()
-            if rem <= 0:
-                raise TimeoutError(f"CDP command timed out: {method}")
-            raw = self._ws.recv_text(timeout=rem)
-            msg = json.loads(raw)
-            if msg.get("id") == req_id:
-                if "error" in msg:
-                    raise CDPError(f"CDP error in {method}: {msg['error']}")
-                return msg.get("result", {})
+            deadline = time.monotonic() + timeout
+            while True:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise TimeoutError(f"CDP command timed out: {method}")
+                raw = self._ws.recv_text(timeout=rem)
+                msg = json.loads(raw)
+                if msg.get("id") == req_id:
+                    if "error" in msg:
+                        raise CDPError(f"CDP error in {method}: {msg['error']}")
+                    return msg.get("result", {})
 
     def enable_domains(self) -> None:
         self.send("Page.enable")
-        self.send("Runtime.enable")
         self.send("Network.enable")
         # Keep page focused logically even when Edge is minimized or Windows is locked (Win+L)
         try:
@@ -326,5 +349,6 @@ class CDPPageClient:
         )
 
     def close(self) -> None:
-        self._closed = True
-        self._ws.close()
+        with self._lock:
+            self._closed = True
+            self._ws.close()

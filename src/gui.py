@@ -19,9 +19,10 @@ from .logging_setup import export_log_lines, list_log_files, read_and_filter_log
 from .orchestrator import RewardsOrchestrator, TaskSnapshot
 from .paths import LOG_DIR, LOG_FILE_PATH
 from .scheduler import DailyScheduler
-from .win_tray import WindowsTrayIcon, apply_tk_window_icon
+from .win_tray import WindowsTrayIcon, apply_tk_window_icon, destroy_hicon
 
 MAX_LOG_LINES_IN_UI = 600
+MAX_LOG_LINES_IN_CENTER = 1500
 
 
 class BingRewardsApp:
@@ -127,13 +128,19 @@ class BingRewardsApp:
     def push_log_from_thread(self, level: str, formatted_line: str) -> None:
         self._log_queue.put((level, formatted_line))
 
+    def _post_ui(self, fn: Callable[[], None]) -> None:
+        if self._exiting:
+            return
+        try:
+            self.root.after(0, fn)
+        except (tk.TclError, RuntimeError):
+            pass
+
     def _on_snapshot_from_thread(self, snapshot: TaskSnapshot) -> None:
-        if not self._exiting:
-            self.root.after(0, lambda s=snapshot: self._apply_snapshot(s))
+        self._post_ui(lambda s=snapshot: self._apply_snapshot(s))
 
     def _on_schedule_text_from_thread(self, text: str) -> None:
-        if not self._exiting:
-            self.root.after(0, lambda t=text: self.schedule_status_var.set(t))
+        self._post_ui(lambda t=text: self.schedule_status_var.set(t))
 
     def _on_notify_from_thread(self, title: str, message: str) -> None:
         if self._tray_icon is not None:
@@ -143,8 +150,7 @@ class BingRewardsApp:
                 pass
 
     def _trigger_scheduled_run(self) -> None:
-        if not self._exiting:
-            self.root.after(0, self.orchestrator.start)
+        self._post_ui(self.orchestrator.start)
 
     # ---------- UI Construction ----------
 
@@ -401,17 +407,18 @@ class BingRewardsApp:
         table_frame = ttk.Frame(daily_rec_tab)
         table_frame.pack(fill=tk.BOTH, expand=True)
 
-        cols = ("day", "status", "pc", "searches", "daily_set", "checkin", "read", "updated")
+        cols = ("day", "status", "pc", "searches", "daily_set", "desktop", "checkin", "read", "updated")
         self.daily_tree = ttk.Treeview(table_frame, columns=cols, show="headings", height=16)
         headings = [
-            ("day", "日期", 95),
-            ("status", "完成状态", 78),
-            ("pc", "PC 搜索", 88),
-            ("searches", "搜索次数", 68),
-            ("daily_set", "每日任务", 95),
-            ("checkin", "移动端签到", 80),
-            ("read", "移动端阅读", 110),
-            ("updated", "最后更新", 135),
+            ("day", "日期", 88),
+            ("status", "完成状态", 74),
+            ("pc", "PC 搜索", 82),
+            ("searches", "次数", 54),
+            ("daily_set", "每日任务/活动", 115),
+            ("desktop", "桌面任务", 68),
+            ("checkin", "移动签到", 72),
+            ("read", "移动阅读", 102),
+            ("updated", "最后更新", 122),
         ]
         for col_id, col_label, col_width in headings:
             self.daily_tree.heading(col_id, text=col_label)
@@ -536,6 +543,7 @@ class BingRewardsApp:
                 f"{rec.pc_points}/{rec.pc_max_points} 分",
                 f"{rec.pc_searches_done} 次",
                 f"{rec.daily_set_done}/{rec.daily_set_total}({rec.daily_set_points}分){more_cell}",
+                "已完成 ✓" if rec.desktop_rewards_done else "未执行",
                 "已完成 ✓" if rec.mobile_checkin_done else "未完成",
                 f"{rec.mobile_read_count}次 ({rec.mobile_read_points}/{rec.mobile_read_max_points}分)",
                 upd_str,
@@ -560,7 +568,7 @@ class BingRewardsApp:
             with open(dest, "w", encoding="utf-8-sig", newline="") as fh:
                 writer = csv.writer(fh)
                 writer.writerow(
-                    ["日期", "状态", "PC积分", "PC上限", "搜索次数", "每日任务完成数", "每日任务积分", "更多活动完成数", "更多活动积分", "移动端签到", "阅读次数", "阅读积分", "最后更新时间"]
+                    ["日期", "状态", "PC积分", "PC上限", "搜索次数", "每日任务完成数", "每日任务积分", "更多活动完成数", "更多活动积分", "桌面端任务", "移动端签到", "阅读次数", "阅读积分", "最后更新时间"]
                 )
                 for rec in records:
                     upd_str = (
@@ -579,6 +587,7 @@ class BingRewardsApp:
                             rec.daily_set_points,
                             f"{rec.more_act_done}/{rec.more_act_total}",
                             rec.more_act_points,
+                            "已完成" if rec.desktop_rewards_done else "未执行",
                             "已完成" if rec.mobile_checkin_done else "未完成",
                             rec.mobile_read_count,
                             f"{rec.mobile_read_points}/{rec.mobile_read_max_points}",
@@ -853,45 +862,58 @@ class BingRewardsApp:
 
     def _save_settings_clicked(self) -> None:
         try:
-            c = self.config
-            c.enable_pc_search = self.var_enable_pc.get()
-            c.enable_daily_set = self.var_enable_daily_set.get()
-            c.enable_more_activities = self.var_enable_more_act.get()
-            c.enable_desktop_rewards = self.var_enable_desktop_rewards.get()
-            c.enable_mobile_checkin = self.var_enable_checkin.get()
-            c.enable_mobile_read = self.var_enable_read.get()
-            c.pc_target_points_override = int(self.var_pc_override.get().strip() or "0")
-            c.mobile_read_target_count = int(self.var_read_target.get().strip() or "10")
-            c.random_slack_enabled = self.var_random_slack.get()
+            from dataclasses import replace
 
-            c.cooldown_mode = self.var_cooldown_mode.get().strip() or "adaptive"
-            c.cooldown_min_minutes = int(self.var_cd_min.get().strip() or "5")
-            c.cooldown_max_minutes = int(self.var_cd_max.get().strip() or "8")
-            c.stagnant_threshold = int(self.var_stagnant.get().strip() or "2")
-            c.fixed_batch_size = int(self.var_batch_size.get().strip() or "4")
-            c.search_delay_min_sec = int(self.var_s_min.get().strip() or "12")
-            c.search_delay_max_sec = int(self.var_s_max.get().strip() or "25")
-            c.click_result_probability = float(self.var_click_prob.get().strip() or "0.35")
+            new_cfg = replace(self.config)
+            new_cfg.enable_pc_search = self.var_enable_pc.get()
+            new_cfg.enable_daily_set = self.var_enable_daily_set.get()
+            new_cfg.enable_more_activities = self.var_enable_more_act.get()
+            new_cfg.enable_desktop_rewards = self.var_enable_desktop_rewards.get()
+            new_cfg.enable_mobile_checkin = self.var_enable_checkin.get()
+            new_cfg.enable_mobile_read = self.var_enable_read.get()
+            new_cfg.pc_target_points_override = int(self.var_pc_override.get().strip() or "0")
+            new_cfg.mobile_read_target_count = int(self.var_read_target.get().strip() or "10")
+            new_cfg.random_slack_enabled = self.var_random_slack.get()
 
-            c.schedule_enabled = self.var_sched_enabled.get()
-            c.schedule_window_start = self.var_win_start.get().strip() or "09:00"
-            c.schedule_window_end = self.var_win_end.get().strip() or "11:30"
-            c.schedule_catchup_enabled = self.var_catchup_enabled.get()
-            c.schedule_catchup_delay_min = int(self.var_catchup_delay.get().strip() or "3")
-            c.autostart_enabled = self.var_autostart.get()
-            c.minimize_to_tray_on_close = self.var_minimize_close.get()
-            c.topmost = self.var_topmost.get()
+            new_cfg.cooldown_mode = self.var_cooldown_mode.get().strip() or "adaptive"
+            new_cfg.cooldown_min_minutes = int(self.var_cd_min.get().strip() or "5")
+            new_cfg.cooldown_max_minutes = int(self.var_cd_max.get().strip() or "8")
+            new_cfg.stagnant_threshold = int(self.var_stagnant.get().strip() or "2")
+            new_cfg.fixed_batch_size = int(self.var_batch_size.get().strip() or "4")
+            new_cfg.search_delay_min_sec = int(self.var_s_min.get().strip() or "12")
+            new_cfg.search_delay_max_sec = int(self.var_s_max.get().strip() or "25")
+            new_cfg.click_result_probability = float(self.var_click_prob.get().strip() or "0.35")
 
-            c.edge_path = self.var_edge_path.get().strip()
-            c.edge_window_mode = self.var_edge_window_mode.get().strip() or "minimized"
-            c.bypass_proxy = self.var_bypass_proxy.get()
+            new_cfg.schedule_enabled = self.var_sched_enabled.get()
+            new_cfg.schedule_window_start = self.var_win_start.get().strip() or "09:00"
+            new_cfg.schedule_window_end = self.var_win_end.get().strip() or "11:30"
+            new_cfg.schedule_catchup_enabled = self.var_catchup_enabled.get()
+            new_cfg.schedule_catchup_delay_min = int(self.var_catchup_delay.get().strip() or "3")
+            new_cfg.autostart_enabled = self.var_autostart.get()
+            new_cfg.minimize_to_tray_on_close = self.var_minimize_close.get()
+            new_cfg.topmost = self.var_topmost.get()
+
+            new_cfg.edge_path = self.var_edge_path.get().strip()
+            new_cfg.edge_window_mode = self.var_edge_window_mode.get().strip() or "minimized"
+            new_cfg.bypass_proxy = self.var_bypass_proxy.get()
             raw_kw = self.custom_kw_text.get("1.0", tk.END).splitlines()
-            c.custom_keywords = [line.strip() for line in raw_kw if line.strip()]
+            new_cfg.custom_keywords = [line.strip() for line in raw_kw if line.strip()]
 
-            c.validate()
-            save_config(c)
-            set_autostart(c.autostart_enabled)
-            self.root.attributes("-topmost", c.topmost)
+            new_cfg.validate()
+            if new_cfg.schedule_window_start > new_cfg.schedule_window_end:
+                messagebox.showerror(
+                    "时间窗口无效",
+                    f"定时窗口开始时间 ({new_cfg.schedule_window_start}) 不能晚于结束时间 ({new_cfg.schedule_window_end})。",
+                )
+                return
+
+            prev_mode = self.config.edge_window_mode
+            save_config(new_cfg)
+            self.config = new_cfg
+            set_autostart(new_cfg.autostart_enabled)
+            self.root.attributes("-topmost", new_cfg.topmost)
+            if new_cfg.edge_window_mode != prev_mode:
+                self.orchestrator.apply_live_window_mode(new_cfg.edge_window_mode)
             self._load_config_into_widgets()
             self.scheduler.recompute_plan()
             self.logger.info("配置已保存并生效。")
@@ -905,6 +927,7 @@ class BingRewardsApp:
         self.config = AppConfig()
         save_config(self.config)
         set_autostart(False)
+        self.root.attributes("-topmost", self.config.topmost)
         self._load_config_into_widgets()
         self.scheduler.recompute_plan()
         self.logger.info("已恢复默认配置。")
@@ -937,13 +960,11 @@ class BingRewardsApp:
         self.logger.info("正在打开微软移动端 OAuth 授权页面...")
 
         def _done(ok: bool, msg: str) -> None:
-            if not self._exiting:
-                self.root.after(
-                    0,
-                    lambda: messagebox.showinfo("OAuth 授权", msg)
-                    if ok
-                    else messagebox.showwarning("OAuth 授权", msg),
-                )
+            self._post_ui(
+                lambda: messagebox.showinfo("OAuth 授权", msg)
+                if ok
+                else messagebox.showwarning("OAuth 授权", msg)
+            )
 
         self.orchestrator.run_oauth_authorization_async(on_done=_done)
 
@@ -971,14 +992,19 @@ class BingRewardsApp:
 
         combined_pts = s.daily_set_points + s.more_act_points
         combined_max = max(1, s.daily_set_max_points + s.more_act_max_points)
+        desk_suffix = (
+            (" · 桌面✓" if s.desktop_rewards_done else " · 桌面待查")
+            if self.config.enable_desktop_rewards
+            else ""
+        )
         if s.more_act_total > 0:
             self.daily_set_text.set(
-                f"每日集 {s.daily_set_done}/{s.daily_set_total} ({s.daily_set_points}分) · "
-                f"更多活动 {s.more_act_done}/{s.more_act_total} ({s.more_act_points}分)"
+                f"每日集 {s.daily_set_done}/{s.daily_set_total}({s.daily_set_points}分) · "
+                f"活动 {s.more_act_done}/{s.more_act_total}({s.more_act_points}分){desk_suffix}"
             )
         else:
             self.daily_set_text.set(
-                f"每日集 {s.daily_set_done}/{s.daily_set_total} ({s.daily_set_points}/{s.daily_set_max_points}分) · 更多活动 暂无"
+                f"每日集 {s.daily_set_done}/{s.daily_set_total}({s.daily_set_points}/{s.daily_set_max_points}分){desk_suffix}"
             )
         self.daily_set_progressbar.config(maximum=combined_max, value=min(combined_pts, combined_max))
 
@@ -1014,6 +1040,9 @@ class BingRewardsApp:
             if self.intervention_frame.winfo_ismapped():
                 self.intervention_frame.pack_forget()
 
+        if s.status == "COMPLETED":
+            self.schedule_status_var.set("今日任务已完成")
+
         # Update tray tooltip
         if self._tray_icon is not None:
             try:
@@ -1024,7 +1053,6 @@ class BingRewardsApp:
     def _drain_log_queue(self) -> None:
         if self._exiting:
             return
-        inserted = False
         new_batch: list[tuple[str, str]] = []
         while True:
             try:
@@ -1032,15 +1060,15 @@ class BingRewardsApp:
             except queue.Empty:
                 break
             new_batch.append((level, line))
-            self.log_text.config(state=tk.NORMAL)
-            tag = level if level in ("WARNING", "ERROR") else ""
-            if tag:
-                self.log_text.insert(tk.END, line + "\n", tag)
-            else:
-                self.log_text.insert(tk.END, line + "\n")
-            inserted = True
 
-        if inserted:
+        if new_batch:
+            self.log_text.config(state=tk.NORMAL)
+            for level, line in new_batch:
+                tag = level if level in ("WARNING", "ERROR") else ""
+                if tag:
+                    self.log_text.insert(tk.END, line + "\n", tag)
+                else:
+                    self.log_text.insert(tk.END, line + "\n")
             # Trim old lines to keep memory & UI snappy during long tray sessions
             line_count = int(self.log_text.index("end-1c").split(".")[0])
             if line_count > MAX_LOG_LINES_IN_UI:
@@ -1061,17 +1089,30 @@ class BingRewardsApp:
                 ]
                 if matched:
                     self._log_center_lines.extend(matched)
-                    if len(self._log_center_lines) > 1500:
-                        self._log_center_lines = self._log_center_lines[-1500:]
+                    if len(self._log_center_lines) > MAX_LOG_LINES_IN_CENTER:
+                        self._log_center_lines = self._log_center_lines[-MAX_LOG_LINES_IN_CENTER:]
                     self.log_center_text.config(state=tk.NORMAL)
+                    insert_start = self.log_center_text.index("end-1c")
                     for lv, ln in matched:
                         tag = lv if lv in ("WARNING", "ERROR", "CRITICAL") else ""
                         if tag:
                             self.log_center_text.insert(tk.END, ln + "\n", tag)
                         else:
                             self.log_center_text.insert(tk.END, ln + "\n")
-                    if kw:
-                        self._highlight_keyword_in_log_center(kw)
+                    center_lines = int(self.log_center_text.index("end-1c").split(".")[0])
+                    if center_lines > MAX_LOG_LINES_IN_CENTER:
+                        self.log_center_text.delete("1.0", f"{center_lines - MAX_LOG_LINES_IN_CENTER}.0")
+                        if kw:
+                            self._highlight_keyword_in_log_center(kw)
+                    elif kw:
+                        start = insert_start
+                        while True:
+                            pos = self.log_center_text.search(kw, start, stopindex=tk.END, nocase=True)
+                            if not pos:
+                                break
+                            end = f"{pos}+{len(kw)}c"
+                            self.log_center_text.tag_add("MATCH", pos, end)
+                            start = end
                     if self.var_log_autoscroll.get():
                         self.log_center_text.see(tk.END)
                     self.log_center_text.config(state=tk.DISABLED)
@@ -1086,10 +1127,10 @@ class BingRewardsApp:
     def _start_tray(self) -> None:
         self._tray_icon = WindowsTrayIcon(
             title="Bing Rewards 自动化助手",
-            on_show=lambda: self.root.after(0, self._show_window),
-            on_start=lambda: self.root.after(0, self._on_start_clicked),
-            on_pause=lambda: self.root.after(0, self._on_pause_clicked),
-            on_exit=lambda: self.root.after(0, self._exit_app),
+            on_show=lambda: self._post_ui(self._show_window),
+            on_start=lambda: self._post_ui(self._on_start_clicked),
+            on_pause=lambda: self._post_ui(self._on_pause_clicked),
+            on_exit=lambda: self._post_ui(self._exit_app),
             logger=self.logger,
         )
         self._tray_icon.start()
@@ -1124,12 +1165,16 @@ class BingRewardsApp:
             return
         self._exiting = True
         self.scheduler.stop()
-        self.orchestrator.stop()
+        # Wait cleanly for worker to close dedicated Edge & prune caches (prevents orphan msedge.exe)
+        self.orchestrator.shutdown(timeout=5.0)
         if self._tray_icon is not None:
             try:
                 self._tray_icon.stop()
             except Exception:
                 pass
+        if self._window_hicon is not None:
+            destroy_hicon(self._window_hicon)
+            self._window_hicon = None
         try:
             self.root.destroy()
         except Exception:

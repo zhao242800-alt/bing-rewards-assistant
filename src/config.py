@@ -67,14 +67,32 @@ class AppConfig:
         detected = detect_edge_executable()
         return detected or ""
 
+    @staticmethod
+    def _safe_int(value: Any, default: int) -> int:
+        try:
+            if isinstance(value, bool):
+                return default
+            return int(value)
+        except (TypeError, ValueError):
+            return default
+
+    @staticmethod
+    def _safe_float(value: Any, default: float) -> float:
+        try:
+            if isinstance(value, bool):
+                return default
+            return float(value)
+        except (TypeError, ValueError):
+            return default
+
     def validate(self) -> None:
-        """Clamp numeric fields into safe ranges."""
-        self.pc_target_points_override = max(0, int(self.pc_target_points_override))
-        self.pc_fallback_max_points = max(3, int(self.pc_fallback_max_points))
-        self.pc_points_per_search = max(1, int(self.pc_points_per_search))
-        self.mobile_read_target_count = max(1, min(30, int(self.mobile_read_target_count)))
-        self.random_slack_probability = max(0.0, min(1.0, float(self.random_slack_probability)))
-        self.random_slack_max_searches = max(1, min(5, int(self.random_slack_max_searches)))
+        """Clamp numeric fields into safe ranges (resilient to malformed JSON values)."""
+        self.pc_target_points_override = max(0, self._safe_int(self.pc_target_points_override, 0))
+        self.pc_fallback_max_points = max(3, self._safe_int(self.pc_fallback_max_points, 60))
+        self.pc_points_per_search = max(1, self._safe_int(self.pc_points_per_search, 3))
+        self.mobile_read_target_count = max(1, min(30, self._safe_int(self.mobile_read_target_count, 10)))
+        self.random_slack_probability = max(0.0, min(1.0, self._safe_float(self.random_slack_probability, 0.25)))
+        self.random_slack_max_searches = max(1, min(5, self._safe_int(self.random_slack_max_searches, 2)))
 
         if self.cooldown_mode not in ("adaptive", "fixed_batch"):
             self.cooldown_mode = "adaptive"
@@ -82,23 +100,24 @@ class AppConfig:
         if self.edge_window_mode not in ("minimized", "small_corner", "normal"):
             self.edge_window_mode = "minimized"
 
-        self.cooldown_min_minutes = max(1, int(self.cooldown_min_minutes))
-        self.cooldown_max_minutes = max(self.cooldown_min_minutes, int(self.cooldown_max_minutes))
-        self.stagnant_threshold = max(1, min(5, int(self.stagnant_threshold)))
-        self.max_cooldown_cycles = max(1, min(24, int(self.max_cooldown_cycles)))
-        self.fixed_batch_size = max(1, min(20, int(self.fixed_batch_size)))
+        self.cooldown_min_minutes = max(1, self._safe_int(self.cooldown_min_minutes, 5))
+        self.cooldown_max_minutes = max(self.cooldown_min_minutes, self._safe_int(self.cooldown_max_minutes, 8))
+        self.stagnant_threshold = max(1, min(5, self._safe_int(self.stagnant_threshold, 2)))
+        self.max_cooldown_cycles = max(1, min(24, self._safe_int(self.max_cooldown_cycles, 8)))
+        self.fixed_batch_size = max(1, min(20, self._safe_int(self.fixed_batch_size, 4)))
 
-        self.search_delay_min_sec = max(3, int(self.search_delay_min_sec))
-        self.search_delay_max_sec = max(self.search_delay_min_sec, int(self.search_delay_max_sec))
-        self.read_delay_min_sec = max(5, int(self.read_delay_min_sec))
-        self.read_delay_max_sec = max(self.read_delay_min_sec, int(self.read_delay_max_sec))
-        self.click_result_probability = max(0.0, min(1.0, float(self.click_result_probability)))
-        self.schedule_catchup_delay_min = max(1, min(60, int(self.schedule_catchup_delay_min)))
+        self.search_delay_min_sec = max(3, self._safe_int(self.search_delay_min_sec, 12))
+        self.search_delay_max_sec = max(self.search_delay_min_sec, self._safe_int(self.search_delay_max_sec, 25))
+        self.read_delay_min_sec = max(5, self._safe_int(self.read_delay_min_sec, 18))
+        self.read_delay_max_sec = max(self.read_delay_min_sec, self._safe_int(self.read_delay_max_sec, 35))
+        self.click_result_probability = max(0.0, min(1.0, self._safe_float(self.click_result_probability, 0.35)))
+        self.schedule_catchup_delay_min = max(1, min(60, self._safe_int(self.schedule_catchup_delay_min, 3)))
         self.schedule_window_start = self._normalize_hhmm(self.schedule_window_start, "09:00")
         self.schedule_window_end = self._normalize_hhmm(self.schedule_window_end, "11:30")
 
+        raw_kw = self.custom_keywords if isinstance(self.custom_keywords, list) else []
         cleaned_kw = []
-        for kw in self.custom_keywords:
+        for kw in raw_kw:
             s = str(kw).strip()
             if s:
                 cleaned_kw.append(s)
@@ -127,7 +146,9 @@ def load_config(path: Path = CONFIG_PATH) -> AppConfig:
         return cfg
 
     try:
-        raw: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raw = {}
     except (OSError, json.JSONDecodeError):
         cfg = AppConfig()
         cfg.validate()

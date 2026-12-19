@@ -130,6 +130,11 @@ class TokenStore:
     def exists(self) -> bool:
         return self.path.is_file()
 
+    def is_valid_stored(self) -> bool:
+        """Return True only if the encrypted token file exists, decrypts cleanly, and has a refresh token."""
+        token = self.load()
+        return bool(token and token.refresh_token)
+
     def save(self, token: OAuthTokenData) -> None:
         ensure_directories()
         token.updated_at = time.time()

@@ -7,6 +7,7 @@ import logging
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 import re
+import sys
 import time
 from typing import Callable
 
@@ -147,10 +148,11 @@ def setup_logging(
         session_handler.setFormatter(fmt)
         logger.addHandler(session_handler)
 
-    stream_handler = logging.StreamHandler()
-    stream_handler.setLevel(logging.INFO)
-    stream_handler.setFormatter(fmt)
-    logger.addHandler(stream_handler)
+    if sys.stderr is not None:
+        stream_handler = logging.StreamHandler(sys.stderr)
+        stream_handler.setLevel(logging.INFO)
+        stream_handler.setFormatter(fmt)
+        logger.addHandler(stream_handler)
 
     if ui_callback is not None:
         cb_handler = CallbackHandler(ui_callback)
@@ -205,11 +207,7 @@ def read_and_filter_log(
 
     target_level = level.upper().strip() or "ALL"
     kw_lower = keyword.strip().lower()
-
-    # Group multi-line entries (e.g. tracebacks) with their leading timestamped record
-    records: deque[tuple[str, list[str]]] = deque(maxlen=max(100, int(max_lines)))
-    current_level = "INFO"
-    current_lines: list[str] = []
+    cap = max(1, int(max_lines))
 
     raw_bytes = log_path.read_bytes()
     try:
@@ -217,12 +215,28 @@ def read_and_filter_log(
     except UnicodeDecodeError:
         text = raw_bytes.decode("gbk", errors="replace")
 
+    # Filter complete multi-line records BEFORE bounding by max_lines so older matching records are not lost
+    result: deque[tuple[str, str]] = deque(maxlen=cap)
+    current_level = "INFO"
+    current_lines: list[str] = []
+
+    def _flush_record() -> None:
+        if not current_lines:
+            return
+        if target_level != "ALL" and current_level != target_level:
+            return
+        if kw_lower:
+            joined = "\n".join(current_lines).lower()
+            if kw_lower not in joined:
+                return
+        for ln in current_lines:
+            result.append((current_level, ln))
+
     for raw in text.splitlines():
         line = raw.rstrip("\r\n")
         m = _LOG_LEVEL_RE.match(line)
         if m:
-            if current_lines:
-                records.append((current_level, current_lines))
+            _flush_record()
             current_level = m.group(1)
             current_lines = [line]
         else:
@@ -230,23 +244,9 @@ def read_and_filter_log(
                 current_lines = [line]
             else:
                 current_lines.append(line)
-    if current_lines:
-        records.append((current_level, current_lines))
+    _flush_record()
 
-    result: list[tuple[str, str]] = []
-    for rec_level, rec_lines in records:
-        if target_level != "ALL" and rec_level != target_level:
-            continue
-        if kw_lower:
-            joined = "\n".join(rec_lines).lower()
-            if kw_lower not in joined:
-                continue
-        for ln in rec_lines:
-            result.append((rec_level, ln))
-
-    if len(result) > max_lines:
-        result = result[-max_lines:]
-    return result
+    return list(result)
 
 
 def export_log_lines(lines: list[tuple[str, str]], dest: Path) -> None:

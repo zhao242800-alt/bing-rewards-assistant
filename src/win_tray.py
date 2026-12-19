@@ -255,6 +255,16 @@ def apply_tk_window_icon(tk_root) -> int | None:
     return None
 
 
+def destroy_hicon(hicon: int | None) -> None:
+    """Release a Win32 HICON handle safely."""
+    if not hicon:
+        return
+    try:
+        _user32.DestroyIcon(hicon)
+    except Exception:
+        pass
+
+
 class WindowsTrayIcon:
     """Native Windows system tray icon with menu, double/left click restore, and notifications."""
 
@@ -283,6 +293,7 @@ class WindowsTrayIcon:
         self._hicon: HICON | None = None
         self._wndproc_ref = WNDPROC(self._wndproc)
         self._ready = threading.Event()
+        self._lock = threading.Lock()
         self._stopped = False
         self._icon_added = False
         self._add_retry_count = 0
@@ -296,19 +307,21 @@ class WindowsTrayIcon:
         self._ready.wait(timeout=3.0)
 
     def set_tooltip(self, text: str) -> None:
-        self._title = text[:127]
-        if self._hwnd and not self._stopped:
-            nid = self._make_nid(NIF_TIP)
-            nid.szTip = self._title
-            _shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid))
+        with self._lock:
+            self._title = text[:127]
+            if self._hwnd and self._icon_added and not self._stopped:
+                nid = self._make_nid(NIF_TIP)
+                nid.szTip = self._title
+                _shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid))
 
     def notify(self, message: str, title: str = "Bing Rewards 助手") -> None:
-        if self._hwnd and not self._stopped:
-            nid = self._make_nid(NIF_INFO)
-            nid.szInfo = message[:255]
-            nid.szInfoTitle = title[:63]
-            nid.dwInfoFlags = NIIF_INFO
-            _shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid))
+        with self._lock:
+            if self._hwnd and self._icon_added and not self._stopped:
+                nid = self._make_nid(NIF_INFO)
+                nid.szInfo = message[:255]
+                nid.szInfoTitle = title[:63]
+                nid.dwInfoFlags = NIIF_INFO
+                _shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid))
 
     def stop(self) -> None:
         if self._stopped:
@@ -450,6 +463,11 @@ class WindowsTrayIcon:
         self._hwnd = _user32.CreateWindowExW(
             0, class_name, TRAY_WINDOW_TITLE, 0, 0, 0, 0, 0, None, None, hinst, None
         )
+        if not self._hwnd:
+            if self._logger is not None:
+                self._logger.warning("创建系统托盘宿主窗口失败，托盘图标不可用。")
+            self._ready.set()
+            return
         self._hicon = create_native_hicon()
 
         self._ensure_tray_icon()

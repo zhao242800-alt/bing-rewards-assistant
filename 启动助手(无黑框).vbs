@@ -21,6 +21,11 @@ End Sub
 Sub WriteLog(msg)
     On Error Resume Next
     EnsureDir logDir
+    If fso.FileExists(vbsLogPath) Then
+        If fso.GetFile(vbsLogPath).Size > 524288 Then
+            fso.DeleteFile vbsLogPath, True
+        End If
+    End If
     Dim ts, fh
     ts = Year(Now) & "-" & Right("0" & Month(Now), 2) & "-" & Right("0" & Day(Now), 2) & " " & _
          Right("0" & Hour(Now), 2) & ":" & Right("0" & Minute(Now), 2) & ":" & Right("0" & Second(Now), 2)
@@ -144,7 +149,7 @@ Else
 End If
 
 On Error Resume Next
-diagCmd = "cmd /c " & diagExe & " -s """ & appPath & """ --help > """ & diagLogPath & """ 2>&1"
+diagCmd = "cmd /c """ & diagExe & " -s """ & appPath & """ --help > """ & diagLogPath & """ 2>&1"""
 diagRc = shell.Run(diagCmd, 0, True)
 WriteLog "Diagnostic command=" & diagCmd & " | exitCode=" & diagRc & " | err=" & Err.Number & " " & Err.Description
 On Error GoTo 0

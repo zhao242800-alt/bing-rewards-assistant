@@ -269,6 +269,12 @@ pytest tests/test_core.py -v
 
 ## 更新日志
 
+### 2026-12-22
+- **修复电脑端 Rewards 桌面应用每周专属任务与高分活动卡片漏识别/误匹配问题**：
+  - **移除对 `rnoreward=1` 参数的误过滤**：微软官方会为桌面端每周专属任务（+10 分）及 `/earn` 独立高分卡片（如 +15 分）的跳转链接自动附加 `&rnoreward=1`（用于防止重复发放 +3 分 PC 搜索积分）；此前 [pc_search.py](src/pc_search.py) 在 `_complete_desktop_quest_page()` 与 `_discover_desktop_earn_items()` 中将其当作无奖励链接过滤，导致已解锁子项与高分卡片被跳过，现已取消该过滤；
+  - **修复 `cursor-pointer` 样式名导致的 0 分推广卡片误匹配**：将 `hasPointBadge` 中的 `[class*="point" i]` 精确调整为 `[class*="coin" i]` 及积分 `aria-label`/文本匹配，避免把 Tailwind `cursor-pointer` 类名的 0 分导流卡片误判为积分任务；
+  - 新增对应回归单元测试（[test_core.py](tests/test_core.py)，33/33 通过），并在实机自动运行中验证成功完成每周专属任务子项与 +15 分桌面端卡片。
+
 ### 2026-12-19
 - **瘦身防膨胀：阻止 Edge 下载数百 MB 后台组件并自动清理冗余缓存**：
   - 在 Edge 启动参数增加 `--disable-component-update` 与 `--disable-extensions`，防止运行期间在 `data/edge_profile/` 自动下载 `component_crx_cache`、`ProvenanceData` 等数百 MB 组件与模型包；

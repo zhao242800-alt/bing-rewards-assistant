@@ -1561,6 +1561,20 @@ def test_config_corrupt_types_and_third_party_indexeddb_pruning(tmp_path: Path) 
     assert not sina_idb.exists()
 
 
+def test_desktop_quest_allows_rnoreward_param_and_avoids_cursor_pointer_match() -> None:
+    import inspect
+    from src.pc_search import EdgeBrowserSession
+
+    quest_src = inspect.getsource(EdgeBrowserSession._complete_desktop_quest_page)
+    discover_src = inspect.getsource(EdgeBrowserSession._discover_desktop_earn_items)
+    # Weekly desktop quest links legitimately carry &rnoreward=1 (suppresses duplicate +3 search pts)
+    assert "includes('rnoreward=1')" not in quest_src
+    assert "includes('rnoreward=1')" not in discover_src
+    # Must not use [class*="point"] which false-matches Tailwind cursor-pointer
+    assert '[class*="point"' not in discover_src
+
+
+
 
 
 

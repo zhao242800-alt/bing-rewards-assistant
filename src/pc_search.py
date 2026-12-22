@@ -1785,7 +1785,7 @@ class EdgeBrowserSession:
             const earnCards = [];
             const seenCards = new Set();
             const isBadHref = (low) => {
-                if (!low || low.includes('rnoreward=1')) return true;
+                if (!low) return true;
                 return [
                     '/apps/wallpaper', 'rwgbopen=1', 'account/general',
                     '/earn/quest/', 'referandearn', '/redeem', 'microsoftstore',
@@ -1793,7 +1793,8 @@ class EdgeBrowserSession:
                 ].some(p => low.includes(p));
             };
             const hasPointBadge = (el, text) => {
-                if (el.querySelector('[class*="point" i], [class*="coin" i], [aria-label*="分"], [aria-label*="point" i]')) {
+                // Avoid class-name substring match on "point" because Tailwind "cursor-pointer" false-matches
+                if (el.querySelector('[class*="coin" i], [aria-label*="积分"], [aria-label*="分"], [aria-label*="point" i]')) {
                     return true;
                 }
                 if (/(?:\+\s*\d{1,3}|\d{1,3}\s*分|\d{1,3}\s*pts?)(?:\s|$)/i.test(text)) {
@@ -1871,7 +1872,8 @@ class EdgeBrowserSession:
                     continue;
                 }
                 const href = ctrl.getAttribute('href') || ctrl.href || '';
-                if (href.toLowerCase().includes('rnoreward=1')) continue;
+                // Note: Microsoft appends &rnoreward=1 to quest links so clicking them does NOT double-award
+                // +3 PC search points on top of the +10 quest reward; do NOT filter out rnoreward=1 here!
                 const ctext = (ctrl.innerText || '').trim();
                 if (!(/\d+/.test(ctext) || href.includes('bing.com/'))) continue;
                 const key = title + '|' + href;

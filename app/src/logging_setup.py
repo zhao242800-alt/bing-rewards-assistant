@@ -22,9 +22,9 @@ DIAGNOSTIC_LOG_NAMES = (
     "session_prev.log",
     "startup_trace.log",
     "startup_error.log",
+    "updater.log",
     "launcher_vbs.log",
     "launcher_vbs_diag.log",
-    "launcher_bat.log",
 )
 
 
@@ -103,16 +103,114 @@ class StartupWindowHandler(logging.Handler):
         super().close()
 
 
+def compute_log_rotation_params(max_total_mb: int) -> tuple[int, int]:
+    """Compute (max_bytes_per_file, backup_count) so total rotated logs stay within max_total_mb."""
+    total_mb = max(1, min(500, int(max_total_mb)))
+    if total_mb == 1:
+        return 512 * 1024, 1
+    if total_mb == 2:
+        return 1024 * 1024, 1
+    if total_mb <= 5:
+        return 1024 * 1024, total_mb - 1
+    backup_count = 4
+    max_bytes = (total_mb * 1024 * 1024) // (backup_count + 1)
+    return max(256 * 1024, max_bytes), backup_count
+
+
+def prune_excess_log_files(
+    log_dir: Path = LOG_DIR,
+    *,
+    max_total_mb: int = 10,
+    max_backup_count: int = 4,
+    active_name: str = LOG_FILE_PATH.name,
+) -> int:
+    """Remove excess rotated/oldest backup log files when total log size exceeds max_total_mb."""
+    if not log_dir.is_dir():
+        return 0
+    freed = 0
+    budget_bytes = max(1, int(max_total_mb)) * 1024 * 1024
+
+    # 1. Remove rotated bing_rewards.log.<N> beyond max_backup_count
+    rotated: list[tuple[int, Path]] = []
+    for p in log_dir.iterdir():
+        if not p.is_file():
+            continue
+        if p.name.startswith(active_name + "."):
+            suffix = p.name.removeprefix(active_name + ".")
+            if suffix.isdigit():
+                idx = int(suffix)
+                if idx > max_backup_count:
+                    try:
+                        freed += p.stat().st_size
+                        p.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                else:
+                    rotated.append((idx, p))
+
+    # 2. If total size across logs/ still exceeds budget, prune oldest rotated/diagnostic files (never active log)
+    def _total_log_bytes() -> int:
+        total = 0
+        for item in log_dir.iterdir():
+            if item.is_file() and (item.name.startswith(active_name) or item.name in DIAGNOSTIC_LOG_NAMES):
+                try:
+                    total += item.stat().st_size
+                except OSError:
+                    pass
+        return total
+
+    if _total_log_bytes() > budget_bytes:
+        # Delete highest-numbered (oldest) rotated backups first
+        for _idx, p in sorted(rotated, key=lambda pair: pair[0], reverse=True):
+            if _total_log_bytes() <= budget_bytes:
+                break
+            try:
+                sz = p.stat().st_size
+                p.unlink(missing_ok=True)
+                freed += sz
+            except OSError:
+                pass
+
+    return freed
+
+
+def apply_log_size_limit(
+    logger: logging.Logger,
+    max_total_mb: int,
+    log_dir: Path = LOG_DIR,
+) -> int:
+    """Update live RotatingFileHandler rotation limits and prune excess backup files."""
+    max_bytes, backup_count = compute_log_rotation_params(max_total_mb)
+    for handler in list(logger.handlers):
+        if isinstance(handler, RotatingFileHandler):
+            handler.maxBytes = max_bytes
+            handler.backupCount = backup_count
+    return prune_excess_log_files(
+        log_dir=log_dir,
+        max_total_mb=max_total_mb,
+        max_backup_count=backup_count,
+    )
+
+
 def setup_logging(
     log_path: Path = LOG_FILE_PATH,
     ui_callback: LogCallback | None = None,
     max_bytes: int = 3 * 1024 * 1024,
     backup_count: int = 5,
+    max_total_mb: int | None = None,
     session_window_seconds: float = 900.0,
     force_session_diag: bool = False,
 ) -> logging.Logger:
     """Configure application logger with INFO logs and one-time first-run DEBUG diagnostic log."""
     ensure_directories()
+    if max_total_mb is not None:
+        max_bytes, backup_count = compute_log_rotation_params(max_total_mb)
+        prune_excess_log_files(
+            log_dir=log_path.parent,
+            max_total_mb=max_total_mb,
+            max_backup_count=backup_count,
+            active_name=log_path.name,
+        )
     diag_path = log_path.parent / FIRST_RUN_DIAG_NAME
     enable_diag = force_session_diag or (not diag_path.exists())
 
@@ -141,9 +239,13 @@ def setup_logging(
     logger.addHandler(file_handler)
 
     if enable_diag:
+        diag_cap = 2 * 1024 * 1024
+        if max_total_mb is not None:
+            diag_cap = min(diag_cap, max(256 * 1024, (max(1, int(max_total_mb)) * 1024 * 1024) // 4))
         session_handler = StartupWindowHandler(
             diag_path,
             window_seconds=session_window_seconds,
+            max_bytes=diag_cap,
         )
         session_handler.setFormatter(fmt)
         logger.addHandler(session_handler)

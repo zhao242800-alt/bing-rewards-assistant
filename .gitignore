@@ -13,7 +13,7 @@ oauth_token*
 # Python caches & virtual environments
 __pycache__/
 *.py[co]
-!runtime/**/*.pyd
+!app/runtime/**/*.pyd
 *$py.class
 .venv/
 venv/

@@ -58,6 +58,10 @@ class AppConfig:
     edge_window_mode: str = "minimized"  # "minimized" | "small_corner" | "normal"
     topmost: bool = False
     minimize_to_tray_on_close: bool = True
+    exit_after_run: bool = False
+    auto_check_update: bool = True
+    update_mirror_url: str = ""
+    log_max_total_mb: int = 10
     custom_keywords: list[str] = field(default_factory=list)
 
     def resolved_edge_path(self) -> str:
@@ -114,6 +118,10 @@ class AppConfig:
         self.schedule_catchup_delay_min = max(1, min(60, self._safe_int(self.schedule_catchup_delay_min, 3)))
         self.schedule_window_start = self._normalize_hhmm(self.schedule_window_start, "09:00")
         self.schedule_window_end = self._normalize_hhmm(self.schedule_window_end, "11:30")
+        self.exit_after_run = bool(self.exit_after_run)
+        self.auto_check_update = bool(self.auto_check_update)
+        self.update_mirror_url = str(self.update_mirror_url or "").strip()
+        self.log_max_total_mb = max(1, min(500, self._safe_int(self.log_max_total_mb, 10)))
 
         raw_kw = self.custom_keywords if isinstance(self.custom_keywords, list) else []
         cleaned_kw = []

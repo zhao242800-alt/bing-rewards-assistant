@@ -7,9 +7,10 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
+APP_DIR = Path(__file__).resolve().parent.parent
+PROJECT_ROOT = APP_DIR.parent
+if str(APP_DIR) not in sys.path:
+    sys.path.insert(0, str(APP_DIR))
 
 from src.config import AppConfig, load_config, save_config  # noqa: E402
 from src.mobile_rewards import (  # noqa: E402
@@ -1572,6 +1573,252 @@ def test_desktop_quest_allows_rnoreward_param_and_avoids_cursor_pointer_match() 
     assert "includes('rnoreward=1')" not in discover_src
     # Must not use [class*="point"] which false-matches Tailwind cursor-pointer
     assert '[class*="point"' not in discover_src
+
+
+def test_vbs_launcher_layout_and_exit_after_run_config_and_callback(tmp_path: Path) -> None:
+    import logging
+    from src.autostart import build_autostart_command
+    from src.config import AppConfig, load_config, save_config
+    from src.orchestrator import RewardsOrchestrator
+    from src.paths import APP_DIR, APPLY_UPDATE_SCRIPT, DATA_DIR, LAUNCHER_PATH, LOG_DIR, PROJECT_ROOT
+    from src.state_store import StateStore
+    from src.token_store import TokenStore
+
+    # 1. Single VBS launcher + README at project root, core files inside app/, no docs/ or unsigned .exe
+    assert LAUNCHER_PATH == PROJECT_ROOT / "启动助手.vbs"
+    assert LAUNCHER_PATH.is_file()
+    assert (PROJECT_ROOT / "README.md").is_file()
+    assert not (PROJECT_ROOT / "docs").exists()
+    assert not (PROJECT_ROOT / "启动助手.exe").exists()
+    assert not (PROJECT_ROOT / "启动助手(带控制台日志).bat").exists()
+    assert not (PROJECT_ROOT / "启动助手(无黑框).vbs").exists()
+    assert not (PROJECT_ROOT / "app.py").exists()
+    assert APP_DIR == PROJECT_ROOT / "app"
+    assert (APP_DIR / "app.py").is_file()
+    assert APPLY_UPDATE_SCRIPT == APP_DIR / "apply_update.py" and APPLY_UPDATE_SCRIPT.is_file()
+    assert DATA_DIR == PROJECT_ROOT / "data"
+    assert LOG_DIR == PROJECT_ROOT / "logs"
+    cmd = build_autostart_command()
+    assert "wscript.exe" in cmd.lower() and "启动助手.vbs" in cmd
+
+    # 2. exit_after_run & update config defaults & roundtrip
+    cfg_path = tmp_path / "config.json"
+    cfg = AppConfig()
+    assert cfg.exit_after_run is False
+    assert cfg.auto_check_update is True
+    assert cfg.update_mirror_url == ""
+    cfg.exit_after_run = True
+    cfg.auto_check_update = False
+    cfg.update_mirror_url = "https://gh-proxy.com/"
+    save_config(cfg, cfg_path)
+    loaded = load_config(cfg_path)
+    assert loaded.exit_after_run is True
+    assert loaded.auto_check_update is False
+    assert loaded.update_mirror_url == "https://gh-proxy.com/"
+
+    # 3. on_run_completed fires only when a run finishes with COMPLETED (not on cancel)
+    store = StateStore(tmp_path / "state.db")
+    tokens = TokenStore(tmp_path / "token.bin")
+    logger = logging.getLogger("test_exit_after_run")
+    events: list[str] = []
+
+    run_cfg = AppConfig(
+        enable_pc_search=False,
+        enable_daily_set=False,
+        enable_more_activities=False,
+        enable_desktop_rewards=False,
+        enable_mobile_checkin=False,
+        enable_mobile_read=False,
+        exit_after_run=True,
+    )
+    orch = RewardsOrchestrator(
+        get_config=lambda: run_cfg,
+        state_store=store,
+        token_store=tokens,
+        logger=logger,
+        on_snapshot=lambda snap: events.append(f"snap:{snap.status}"),
+        on_notify=lambda _t, _m: None,
+        on_run_completed=lambda: events.append("run_completed"),
+    )
+    orch._run_safe()
+    assert "snap:COMPLETED" in events
+    assert events[-1] == "run_completed"
+
+    # Cancelled run must NOT trigger on_run_completed
+    events.clear()
+    orch._stop_event.set()
+    orch._run_safe()
+    assert "run_completed" not in events
+
+
+def test_updater_validation_bundle_and_pure_python_hot_update_and_rollback(tmp_path: Path) -> None:
+    import hashlib
+    import os
+    import shutil
+    import subprocess
+    import zipfile
+    from make_release_bundle import build_source_bundle
+    from src.paths import APPLY_UPDATE_SCRIPT, PROJECT_ROOT
+    from src.updater import (
+        UpdateError,
+        _classify_mirror_or_proxy,
+        _parse_sha256sums,
+        is_newer_version,
+        parse_version,
+        validate_source_bundle_zip,
+    )
+
+    # 1. Version parsing & comparison
+    assert parse_version("v1.2.10") == (1, 2, 10)
+    assert is_newer_version("1.0.1", "1.0.0") is True
+    assert is_newer_version("v1.10.0", "1.2.0") is True
+    assert is_newer_version("1.0.0", "1.0.0") is False
+    assert is_newer_version("0.9.9", "1.0.0") is False
+
+    # 2. Mirror vs local proxy classification & sha256sums parsing
+    assert _classify_mirror_or_proxy("http://127.0.0.1:7890") == ("http://127.0.0.1:7890", "")
+    assert _classify_mirror_or_proxy("127.0.0.1:7890") == ("http://127.0.0.1:7890", "")
+    assert _classify_mirror_or_proxy("https://gh-proxy.com/") == ("", "https://gh-proxy.com")
+    fake_sha = "a" * 64
+    assert _parse_sha256sums(f"{fake_sha}  bing-rewards-src-v1.0.1.zip\n", "bing-rewards-src-v1.0.1.zip") == fake_sha
+
+    # 3. Build real source bundle (~80 KB) and validate it passes allowlist
+    bundle_zip, _bundle_sha = build_source_bundle(PROJECT_ROOT, tmp_path / "dist", "1.0.1")
+    assert bundle_zip.is_file()
+    assert bundle_zip.stat().st_size < 512 * 1024  # lightweight source bundle
+    members = validate_source_bundle_zip(bundle_zip)
+    assert "app/app.py" in members and "app/src/version.py" in members and "README.md" in members
+    assert not any(m.startswith("data/") or m.startswith("logs/") or "runtime/" in m for m in members)
+
+    # 4. Security: reject zip touching data/ or path traversal
+    for bad_name in ("../evil.py", "data/config.json", "evil.exe", "app/runtime/python/evil.dll"):
+        bad_zip = tmp_path / f"bad_{abs(hash(bad_name))}.zip"
+        with zipfile.ZipFile(bad_zip, "w") as zf:
+            zf.writestr("app/app.py", "pass\n")
+            zf.writestr("app/src/version.py", 'APP_VERSION = "1.0.1"\n')
+            zf.writestr(bad_name, "malicious")
+        try:
+            validate_source_bundle_zip(bad_zip)
+            raise AssertionError(f"Expected UpdateError for {bad_name}")
+        except UpdateError:
+            pass
+
+    # 5. End-to-end test of pure-Python app/apply_update.py (success + auto-rollback)
+    sandbox = tmp_path / "sandbox"
+    (sandbox / "app" / "src").mkdir(parents=True)
+    (sandbox / "data" / "updates").mkdir(parents=True)
+    shutil.copy2(APPLY_UPDATE_SCRIPT, sandbox / "app" / "apply_update.py")
+
+    # Existing personal data must remain untouched
+    user_cfg = sandbox / "data" / "config.json"
+    user_cfg.write_text('{"keep_me": true}', encoding="utf-8")
+
+    v1_code = (
+        "from pathlib import Path\n"
+        "root = Path(__file__).resolve().parent.parent\n"
+        "(root / 'logs').mkdir(exist_ok=True)\n"
+        "(root / 'logs' / '.boot_ok').write_text('v1', encoding='utf-8')\n"
+        "(root / 'data' / 'ran_version.txt').write_text('1.0.0', encoding='utf-8')\n"
+    )
+    (sandbox / "app" / "app.py").write_text(v1_code, encoding="utf-8")
+    (sandbox / "app" / "src" / "version.py").write_text('APP_VERSION = "1.0.0"\n', encoding="utf-8")
+
+    # 5a. Valid update v2 -> succeeds, preserves data/config.json, writes last_updated.txt
+    v2_code = v1_code.replace("'1.0.0'", "'2.0.0'")
+    v2_zip = sandbox / "data" / "updates" / "staged.zip"
+    with zipfile.ZipFile(v2_zip, "w") as zf:
+        zf.writestr("app/app.py", v2_code)
+        zf.writestr("app/src/version.py", 'APP_VERSION = "2.0.0"\n')
+    v2_sha = hashlib.sha256(v2_zip.read_bytes()).hexdigest()
+    (sandbox / "data" / "updates" / "pending.txt").write_text(
+        f"zip={v2_zip}\nsha256={v2_sha}\nversion=2.0.0\nargs=\n",
+        encoding="utf-8",
+    )
+    env = dict(os.environ)
+    env["BING_LAUNCHER_NO_UI"] = "1"
+    res = subprocess.run(
+        [sys.executable, "-s", str(sandbox / "app" / "apply_update.py"), "0"],
+        cwd=str(sandbox),
+        env=env,
+        timeout=20,
+        check=False,
+    )
+    assert res.returncode == 0
+    assert (sandbox / "data" / "ran_version.txt").read_text(encoding="utf-8").strip() == "2.0.0"
+    assert (sandbox / "data" / "updates" / "last_updated.txt").read_text(encoding="utf-8").strip() == "2.0.0"
+    assert user_cfg.read_text(encoding="utf-8") == '{"keep_me": true}'
+    assert not (sandbox / "data" / "updates" / "pending.txt").exists()
+
+    # 5b. Broken update v3 (crashes immediately without .boot_ok) -> auto-rolls back to v2!
+    v3_zip = sandbox / "data" / "updates" / "staged.zip"
+    with zipfile.ZipFile(v3_zip, "w") as zf:
+        zf.writestr("app/app.py", "raise RuntimeError('broken v3 update')\n")
+        zf.writestr("app/src/version.py", 'APP_VERSION = "3.0.0"\n')
+    v3_sha = hashlib.sha256(v3_zip.read_bytes()).hexdigest()
+    (sandbox / "data" / "updates" / "pending.txt").write_text(
+        f"zip={v3_zip}\nsha256={v3_sha}\nversion=3.0.0\nargs=\n",
+        encoding="utf-8",
+    )
+    res_rb = subprocess.run(
+        [sys.executable, "-s", str(sandbox / "app" / "apply_update.py"), "0"],
+        cwd=str(sandbox),
+        env=env,
+        timeout=25,
+        check=False,
+    )
+    assert res_rb.returncode == 0
+    assert 'APP_VERSION = "2.0.0"' in (sandbox / "app" / "src" / "version.py").read_text(encoding="utf-8")
+    assert (sandbox / "data" / "ran_version.txt").read_text(encoding="utf-8").strip() == "2.0.0"
+    assert user_cfg.read_text(encoding="utf-8") == '{"keep_me": true}'
+
+
+def test_configurable_log_max_total_mb_rotation_and_pruning(tmp_path: Path) -> None:
+    from logging.handlers import RotatingFileHandler
+    from src.config import AppConfig, load_config, save_config
+    from src.logging_setup import apply_log_size_limit, compute_log_rotation_params, setup_logging
+
+    # 1. Config default, clamping, and JSON roundtrip
+    cfg = AppConfig()
+    assert cfg.log_max_total_mb == 10
+    cfg.log_max_total_mb = 9999
+    cfg.validate()
+    assert cfg.log_max_total_mb == 500
+    cfg.log_max_total_mb = 0
+    cfg.validate()
+    assert cfg.log_max_total_mb == 1
+    cfg.log_max_total_mb = 20
+    cfg_path = tmp_path / "config.json"
+    save_config(cfg, cfg_path)
+    assert load_config(cfg_path).log_max_total_mb == 20
+
+    # 2. Rotation budget never exceeds max_total_mb
+    for mb in (1, 2, 3, 5, 10, 20, 50, 100):
+        max_bytes, backups = compute_log_rotation_params(mb)
+        assert max_bytes * (backups + 1) <= mb * 1024 * 1024
+
+    # 3. Live apply_log_size_limit updates handler and prunes excess rotated files
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    active = log_dir / "bing_rewards.log"
+    active.write_bytes(b"a" * (600 * 1024))
+    (log_dir / "bing_rewards.log.1").write_bytes(b"1" * (600 * 1024))
+    (log_dir / "bing_rewards.log.2").write_bytes(b"2" * (600 * 1024))
+    (log_dir / "bing_rewards.log.3").write_bytes(b"3" * (600 * 1024))
+
+    logger = setup_logging(log_path=active, max_total_mb=10, force_session_diag=False)
+    try:
+        freed = apply_log_size_limit(logger, max_total_mb=1, log_dir=log_dir)
+        assert freed >= 1200 * 1024
+        assert active.is_file()
+        assert not (log_dir / "bing_rewards.log.2").exists()
+        assert not (log_dir / "bing_rewards.log.3").exists()
+        rot = [h for h in logger.handlers if isinstance(h, RotatingFileHandler)][0]
+        assert rot.maxBytes == 512 * 1024
+        assert rot.backupCount == 1
+    finally:
+        for h in list(logger.handlers):
+            logger.removeHandler(h)
+            h.close()
 
 
 

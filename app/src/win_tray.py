@@ -299,6 +299,11 @@ class WindowsTrayIcon:
         self._add_retry_count = 0
         self._thread: threading.Thread | None = None
 
+    def is_registered(self) -> bool:
+        """Return True if the system tray icon is currently registered and visible."""
+        with self._lock:
+            return bool(self._icon_added and not self._stopped)
+
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
             return

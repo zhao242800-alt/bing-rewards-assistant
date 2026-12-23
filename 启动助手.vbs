@@ -1,12 +1,13 @@
 Option Explicit
-Dim fso, shell, scriptDir, appPath, logDir, vbsLogPath, diagLogPath, bootMarkerPath
+Dim fso, shell, scriptDir, appDir, appPath, logDir, vbsLogPath, diagLogPath, bootMarkerPath
 Dim pythonwPath, usePyw, extraArgs, i, cmd, diagCmd, diagRc
 
 Set fso = CreateObject("Scripting.FileSystemObject")
 Set shell = CreateObject("WScript.Shell")
 
 scriptDir = fso.GetParentFolderName(WScript.ScriptFullName)
-appPath = fso.BuildPath(scriptDir, "app.py")
+appDir = fso.BuildPath(scriptDir, "app")
+appPath = fso.BuildPath(appDir, "app.py")
 logDir = fso.BuildPath(scriptDir, "logs")
 vbsLogPath = fso.BuildPath(logDir, "launcher_vbs.log")
 diagLogPath = fso.BuildPath(logDir, "launcher_vbs_diag.log")
@@ -39,26 +40,26 @@ WriteLog "=== VBS Launcher Start ==="
 WriteLog "ScriptFullName=" & WScript.ScriptFullName
 WriteLog "ScriptDir=" & scriptDir
 WriteLog "AppPyExists=" & fso.FileExists(appPath)
-WriteLog "RuntimePyW=" & fso.FileExists(fso.BuildPath(scriptDir, "runtime\python\pythonw.exe")) & _
-         " | RuntimeDll=" & fso.FileExists(fso.BuildPath(scriptDir, "runtime\python\python313.dll")) & _
-         " | RuntimeZip=" & fso.FileExists(fso.BuildPath(scriptDir, "runtime\python\python313.zip")) & _
-         " | RuntimePth=" & fso.FileExists(fso.BuildPath(scriptDir, "runtime\python\python313._pth")) & _
-         " | RuntimeTk=" & fso.FileExists(fso.BuildPath(scriptDir, "runtime\python\DLLs\_tkinter.pyd"))
+WriteLog "RuntimePyW=" & fso.FileExists(fso.BuildPath(appDir, "runtime\python\pythonw.exe")) & _
+         " | RuntimeDll=" & fso.FileExists(fso.BuildPath(appDir, "runtime\python\python313.dll")) & _
+         " | RuntimeZip=" & fso.FileExists(fso.BuildPath(appDir, "runtime\python\python313.zip")) & _
+         " | RuntimePth=" & fso.FileExists(fso.BuildPath(appDir, "runtime\python\python313._pth")) & _
+         " | RuntimeTk=" & fso.FileExists(fso.BuildPath(appDir, "runtime\python\DLLs\_tkinter.pyd"))
 
 If Not fso.FileExists(appPath) Then
     WriteLog "ERROR: app.py missing at " & appPath
-    MsgBox "app.py not found: " & appPath & vbCrLf & "Log: " & vbsLogPath, vbCritical, "Bing Rewards Assistant"
+    MsgBox "app\app.py not found: " & appPath & vbCrLf & "Log: " & vbsLogPath, vbCritical, "Bing Rewards Assistant"
     WScript.Quit 1
 End If
 
-' 1. Prefer system Python 3.13+, fallback to bundled portable runtime\python\pythonw.exe
+' 1. Prefer system Python 3.13+, fallback to bundled portable app\runtime\python\pythonw.exe
 Dim candidates, c
 candidates = Array( _
     shell.ExpandEnvironmentStrings("%LOCALAPPDATA%\Programs\Python\Python313\pythonw.exe"), _
     shell.ExpandEnvironmentStrings("%LOCALAPPDATA%\Programs\Python\Python314\pythonw.exe"), _
     "C:\Program Files\Python313\pythonw.exe", _
     "C:\Program Files\Python314\pythonw.exe", _
-    fso.BuildPath(scriptDir, "runtime\python\pythonw.exe") _
+    fso.BuildPath(appDir, "runtime\python\pythonw.exe") _
 )
 pythonwPath = ""
 usePyw = False
@@ -85,7 +86,7 @@ If pythonwPath = "" Then
         WriteLog "ERROR: No Python executable found anywhere."
         Dim errMsg, errTitle
         errMsg = ChrW(&H672A) & ChrW(&H627E) & ChrW(&H5230) & ChrW(&H5185) & ChrW(&H7F6E) & " Python " & _
-                 ChrW(&H8FD0) & ChrW(&H884C) & ChrW(&H65F6) & " (runtime\python\pythonw.exe)" & ChrW(&HFF0C) & _
+                 ChrW(&H8FD0) & ChrW(&H884C) & ChrW(&H65F6) & " (app\runtime\python\pythonw.exe)" & ChrW(&HFF0C) & _
                  ChrW(&H4E14) & ChrW(&H7CFB) & ChrW(&H7EDF) & ChrW(&H672A) & ChrW(&H5B89) & ChrW(&H88C5) & " Python 3.13+." & _
                  vbCrLf & vbCrLf & "Log: " & vbsLogPath
         errTitle = "Bing Rewards Assistant"
@@ -156,7 +157,7 @@ On Error GoTo 0
 
 Dim failMsg
 failMsg = ChrW(&H7A0B) & ChrW(&H5E8F) & ChrW(&H542F) & ChrW(&H52A8) & ChrW(&H5931) & ChrW(&H8D25) & ChrW(&HFF0C) & _
-          "Python " & ChrW(&H672A) & ChrW(&H80FD) & ChrW(&H6B63) & ChrW(&H5E38) & ChrW(&H8FDB) & ChrW(&H5165) & " app.py" & _
+          "Python " & ChrW(&H672A) & ChrW(&H80FD) & ChrW(&H6B63) & ChrW(&H5E38) & ChrW(&H8FDB) & ChrW(&H5165) & " app\app.py" & _
           " (diag exit=" & diagRc & ")." & vbCrLf & vbCrLf & _
           ChrW(&H8BF7) & ChrW(&H67E5) & ChrW(&H770B) & ChrW(&H65E5) & ChrW(&H5FD7) & ":" & vbCrLf & _
           vbsLogPath & vbCrLf & diagLogPath

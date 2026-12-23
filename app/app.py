@@ -11,9 +11,10 @@ import threading
 import traceback
 from pathlib import Path
 
-PROJECT_ROOT = Path(__file__).resolve().parent
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
+APP_DIR = Path(__file__).resolve().parent
+PROJECT_ROOT = APP_DIR.parent
+if str(APP_DIR) not in sys.path:
+    sys.path.insert(0, str(APP_DIR))
 
 ERROR_ALREADY_EXISTS = 183
 ERROR_ACCESS_DENIED = 5
@@ -171,7 +172,11 @@ def main(argv: list[str] | None = None) -> int:
             if ui_ref:
                 ui_ref[0].push_log_from_thread(level, msg)
 
-        logger = setup_logging(ui_callback=ui_log_sink, force_session_diag=args.diag)
+        logger = setup_logging(
+            ui_callback=ui_log_sink,
+            max_total_mb=config.log_max_total_mb,
+            force_session_diag=args.diag,
+        )
         import platform
 
         logger.debug(

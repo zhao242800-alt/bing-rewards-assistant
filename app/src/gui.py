@@ -8,17 +8,27 @@ import logging
 import os
 from pathlib import Path
 import queue
+import threading
 import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 from typing import Callable
+import webbrowser
 
-from .autostart import is_autostart_enabled, set_autostart
+from .autostart import is_autostart_enabled, migrate_legacy_autostart, set_autostart
 from .config import AppConfig, save_config
-from .logging_setup import export_log_lines, list_log_files, read_and_filter_log
+from .logging_setup import apply_log_size_limit, export_log_lines, list_log_files, read_and_filter_log
 from .orchestrator import RewardsOrchestrator, TaskSnapshot
 from .paths import LOG_DIR, LOG_FILE_PATH
 from .scheduler import DailyScheduler
+from .updater import (
+    UpdateInfo,
+    check_for_updates,
+    consume_last_updated_marker,
+    download_and_stage_update,
+    trigger_launcher_apply_update,
+)
+from .version import APP_VERSION
 from .win_tray import WindowsTrayIcon, apply_tk_window_icon, destroy_hicon
 
 MAX_LOG_LINES_IN_UI = 600
@@ -58,15 +68,19 @@ class BingRewardsApp:
         self._tray_icon: WindowsTrayIcon | None = None
         self._tray_notified_hide = False
         self._exiting = False
+        self._auto_exit_after_id: str | None = None
         self._last_auto_refresh_ts: float = 0.0
+        self._update_busy = False
+        self._latest_update_info: UpdateInfo | None = None
 
-        # Sync autostart flag with actual registry state
+        # Migrate legacy VBS launcher autostart entry if present, then sync flag with registry
+        migrate_legacy_autostart()
         self.config.autostart_enabled = is_autostart_enabled()
 
         self.root = tk.Tk()
         if self._start_minimized:
             self.root.withdraw()
-        self.root.title("Bing Rewards 自动化助手 v1.0")
+        self.root.title(f"Bing Rewards 自动化助手 v{APP_VERSION}")
         self.root.geometry("820x620")
         self.root.minsize(760, 560)
         self._window_hicon: int | None = None
@@ -86,6 +100,7 @@ class BingRewardsApp:
             self._on_snapshot_from_thread,
             self._on_notify_from_thread,
         )
+        self.orchestrator.set_on_run_completed(self._on_run_completed_from_thread)
         self.scheduler = scheduler_factory(
             self.get_config,
             self.orchestrator.is_running,
@@ -103,6 +118,10 @@ class BingRewardsApp:
         self.scheduler.start()
         self.root.after(150, self._drain_log_queue)
 
+        updated_ver = consume_last_updated_marker()
+        if updated_ver:
+            self.logger.info("软件已成功热更新至 v%s（原有配置、Edge 登录态与 OAuth 令牌均已保留）。", updated_ver)
+
         if self._start_minimized:
             self.root.withdraw()
         else:
@@ -111,6 +130,8 @@ class BingRewardsApp:
             self.root.lift()
             # Automatically refresh points info right after window opens
             self.root.after(400, self._auto_refresh_points)
+            if self.config.auto_check_update:
+                self.root.after(2500, lambda: self._start_update_check(silent=True))
 
     def _auto_refresh_points(self, force: bool = False) -> None:
         """Auto-refresh points on app launch or restore from system tray (10s debounce)."""
@@ -128,11 +149,11 @@ class BingRewardsApp:
     def push_log_from_thread(self, level: str, formatted_line: str) -> None:
         self._log_queue.put((level, formatted_line))
 
-    def _post_ui(self, fn: Callable[[], None]) -> None:
+    def _post_ui(self, fn: Callable[..., None], *args) -> None:
         if self._exiting:
             return
         try:
-            self.root.after(0, fn)
+            self.root.after(0, lambda: fn(*args))
         except (tk.TclError, RuntimeError):
             pass
 
@@ -197,6 +218,13 @@ class BingRewardsApp:
             font=("Microsoft YaHei UI", 9, "bold"),
             foreground="#0B6A0B",
         ).pack(side=tk.LEFT, padx=(16, 0))
+
+        self.update_btn = ttk.Button(
+            status_row,
+            text=f"检查更新 (v{APP_VERSION})",
+            command=self._on_check_update_clicked,
+        )
+        self.update_btn.pack(side=tk.RIGHT, padx=(10, 0))
 
         self.schedule_status_var = tk.StringVar(value="定时初始化中...")
         ttk.Label(
@@ -717,6 +745,8 @@ class BingRewardsApp:
         self.var_autostart = tk.BooleanVar()
         self.var_minimize_close = tk.BooleanVar()
         self.var_topmost = tk.BooleanVar()
+        self.var_exit_after_run = tk.BooleanVar()
+        self.var_auto_check_update = tk.BooleanVar()
 
         row_s1 = ttk.Frame(g3)
         row_s1.pack(fill=tk.X, pady=2)
@@ -739,6 +769,37 @@ class BingRewardsApp:
         ttk.Checkbutton(row_s3, text="开机自启（静默最小化到托盘）", variable=self.var_autostart).pack(side=tk.LEFT, padx=(0, 14))
         ttk.Checkbutton(row_s3, text="点关闭按钮时隐藏到托盘", variable=self.var_minimize_close).pack(side=tk.LEFT, padx=(0, 14))
         ttk.Checkbutton(row_s3, text="窗口置顶", variable=self.var_topmost).pack(side=tk.LEFT)
+
+        row_s4 = ttk.Frame(g3)
+        row_s4.pack(fill=tk.X, pady=(4, 0))
+        ttk.Checkbutton(
+            row_s4,
+            text="运行完退出软件（每日任务全部完成后自动退出程序）",
+            variable=self.var_exit_after_run,
+        ).pack(side=tk.LEFT, padx=(0, 14))
+        ttk.Checkbutton(
+            row_s4,
+            text="启动时自动检查更新",
+            variable=self.var_auto_check_update,
+        ).pack(side=tk.LEFT)
+
+        row_s5 = ttk.Frame(g3)
+        row_s5.pack(fill=tk.X, pady=(6, 0))
+        ttk.Label(row_s5, text="日志总容量上限 (MB):").pack(side=tk.LEFT)
+        self.var_log_max_mb = tk.StringVar()
+        cb_log_mb = ttk.Combobox(
+            row_s5,
+            textvariable=self.var_log_max_mb,
+            values=["2", "5", "10", "20", "50", "100"],
+            width=8,
+        )
+        cb_log_mb.pack(side=tk.LEFT, padx=(6, 10))
+        cb_log_mb.bind("<MouseWheel>", self._on_settings_mousewheel)
+        ttk.Label(
+            row_s5,
+            text="可下拉选择或手动输入 1–500 MB，超出上限后自动滚动清理旧日志",
+            foreground="#666666",
+        ).pack(side=tk.LEFT)
 
         # Group 4: Browser, Network, Custom Keywords
         g4 = ttk.LabelFrame(inner, text="Edge 路径、国内直连与自定义搜索词", padding=8)
@@ -775,7 +836,20 @@ class BingRewardsApp:
             g4,
             text="强制国内直连（启动 Edge 与请求热词/移动端接口时绕过系统代理）",
             variable=self.var_bypass_proxy,
-        ).pack(anchor=tk.W, pady=(4, 6))
+        ).pack(anchor=tk.W, pady=(4, 4))
+
+        row_upd = ttk.Frame(g4)
+        row_upd.pack(fill=tk.X, pady=(2, 6))
+        ttk.Label(row_upd, text="更新镜像/代理 (可选，留空自动):").pack(side=tk.LEFT)
+        self.var_update_mirror = tk.StringVar()
+        ttk.Entry(row_upd, textvariable=self.var_update_mirror, width=38).pack(
+            side=tk.LEFT, padx=6, fill=tk.X, expand=True
+        )
+        ttk.Label(
+            row_upd,
+            text="如 https://gh-proxy.com/ 或 http://127.0.0.1:7890",
+            foreground="#666666",
+        ).pack(side=tk.LEFT)
 
         ttk.Label(g4, text="自定义优先搜索词（每行一个，留空则完全使用多源热词+本地词库）:").pack(anchor=tk.W)
         self.custom_kw_text = tk.Text(g4, height=4, wrap=tk.WORD)
@@ -852,10 +926,14 @@ class BingRewardsApp:
         self.var_autostart.set(c.autostart_enabled)
         self.var_minimize_close.set(c.minimize_to_tray_on_close)
         self.var_topmost.set(c.topmost)
+        self.var_exit_after_run.set(c.exit_after_run)
+        self.var_auto_check_update.set(c.auto_check_update)
+        self.var_log_max_mb.set(str(c.log_max_total_mb))
 
         self.var_edge_path.set(c.edge_path)
         self.var_edge_window_mode.set(c.edge_window_mode)
         self.var_bypass_proxy.set(c.bypass_proxy)
+        self.var_update_mirror.set(c.update_mirror_url)
         self.custom_kw_text.delete("1.0", tk.END)
         if c.custom_keywords:
             self.custom_kw_text.insert("1.0", "\n".join(c.custom_keywords))
@@ -892,10 +970,14 @@ class BingRewardsApp:
             new_cfg.autostart_enabled = self.var_autostart.get()
             new_cfg.minimize_to_tray_on_close = self.var_minimize_close.get()
             new_cfg.topmost = self.var_topmost.get()
+            new_cfg.exit_after_run = self.var_exit_after_run.get()
+            new_cfg.auto_check_update = self.var_auto_check_update.get()
+            new_cfg.log_max_total_mb = int(self.var_log_max_mb.get().strip() or "10")
 
             new_cfg.edge_path = self.var_edge_path.get().strip()
             new_cfg.edge_window_mode = self.var_edge_window_mode.get().strip() or "minimized"
             new_cfg.bypass_proxy = self.var_bypass_proxy.get()
+            new_cfg.update_mirror_url = self.var_update_mirror.get().strip()
             raw_kw = self.custom_kw_text.get("1.0", tk.END).splitlines()
             new_cfg.custom_keywords = [line.strip() for line in raw_kw if line.strip()]
 
@@ -912,6 +994,15 @@ class BingRewardsApp:
             self.config = new_cfg
             set_autostart(new_cfg.autostart_enabled)
             self.root.attributes("-topmost", new_cfg.topmost)
+            if not new_cfg.exit_after_run:
+                self._cancel_auto_exit()
+            freed_log_bytes = apply_log_size_limit(self.logger, new_cfg.log_max_total_mb)
+            if freed_log_bytes > 0:
+                self.logger.info(
+                    "已按新日志上限 (%d MB) 清理超额历史日志 %.2f MB。",
+                    new_cfg.log_max_total_mb,
+                    freed_log_bytes / (1024 * 1024),
+                )
             if new_cfg.edge_window_mode != prev_mode:
                 self.orchestrator.apply_live_window_mode(new_cfg.edge_window_mode)
             self._load_config_into_widgets()
@@ -928,6 +1019,8 @@ class BingRewardsApp:
         save_config(self.config)
         set_autostart(False)
         self.root.attributes("-topmost", self.config.topmost)
+        self._cancel_auto_exit()
+        apply_log_size_limit(self.logger, self.config.log_max_total_mb)
         self._load_config_into_widgets()
         self.scheduler.recompute_plan()
         self.logger.info("已恢复默认配置。")
@@ -943,6 +1036,7 @@ class BingRewardsApp:
     # ---------- Actions & State Binding ----------
 
     def _on_start_clicked(self) -> None:
+        self._cancel_auto_exit()
         if self.orchestrator.start():
             self.logger.info("已触发手动启动任务。")
 
@@ -1155,15 +1249,202 @@ class BingRewardsApp:
                 pass
 
     def _on_window_close(self) -> None:
-        if self.config.minimize_to_tray_on_close:
+        if (
+            self.config.minimize_to_tray_on_close
+            and self._tray_icon is not None
+            and self._tray_icon.is_registered()
+        ):
             self._hide_to_tray()
         else:
             self._exit_app()
+
+    def _on_check_update_clicked(self) -> None:
+        if self._update_busy:
+            return
+        if self._latest_update_info is not None and self._latest_update_info.has_update:
+            self._prompt_install_update(self._latest_update_info)
+            return
+        self._start_update_check(silent=False)
+
+    def _start_update_check(self, silent: bool = False) -> None:
+        if self._exiting or self._update_busy:
+            return
+        self._update_busy = True
+        if not silent:
+            self.update_btn.config(state=tk.DISABLED, text="检查更新中...")
+        mirror = self.config.update_mirror_url
+
+        def _worker() -> None:
+            try:
+                info = check_for_updates(current_version=APP_VERSION, mirror_or_proxy=mirror)
+                self._post_ui(self._on_update_check_done, info, None, silent)
+            except Exception as exc:
+                self._post_ui(self._on_update_check_done, None, str(exc), silent)
+
+        threading.Thread(target=_worker, name="UpdateChecker", daemon=True).start()
+
+    def _on_update_check_done(
+        self,
+        info: UpdateInfo | None,
+        error: str | None,
+        silent: bool,
+    ) -> None:
+        self._update_busy = False
+        if self._exiting:
+            return
+        self.update_btn.config(state=tk.NORMAL)
+
+        if error:
+            self.update_btn.config(text=f"检查更新 (v{APP_VERSION})")
+            if not silent:
+                self.logger.warning("检查更新失败: %s", error)
+                messagebox.showwarning("检查更新失败", error)
+            return
+
+        if info is None:
+            self.update_btn.config(text=f"检查更新 (v{APP_VERSION})")
+            return
+
+        self._latest_update_info = info
+        if info.has_update:
+            self.update_btn.config(text=f"发现新版本 v{info.latest_version}")
+            self.logger.info(
+                "检测到新版本 v%s（当前 v%s），点击顶部「发现新版本」按钮可一键热更新。",
+                info.latest_version,
+                info.current_version,
+            )
+            if not silent:
+                self._prompt_install_update(info)
+        else:
+            self.update_btn.config(text=f"检查更新 (v{APP_VERSION})")
+            if not silent:
+                note = f"\n\n{info.release_notes}" if "尚未发布" in (info.release_notes or "") else ""
+                messagebox.showinfo(
+                    "已是最新版本",
+                    f"当前版本 v{info.current_version} 已是最新（远端最新：v{info.latest_version}）。{note}",
+                )
+
+    def _prompt_install_update(self, info: UpdateInfo) -> None:
+        if self._update_busy or self._exiting:
+            return
+        notes_preview = (info.release_notes or "无详细更新说明").strip()
+        if len(notes_preview) > 500:
+            notes_preview = notes_preview[:500].rstrip() + "..."
+
+        if not info.download_url or not info.expected_sha256:
+            if messagebox.askyesno(
+                f"发现新版本 v{info.latest_version}",
+                f"当前版本：v{info.current_version}\n"
+                f"最新版本：v{info.latest_version}\n\n"
+                f"更新说明：\n{notes_preview}\n\n"
+                f"该版本未附带自动热更新包（或缺少 SHA-256 校验），是否打开 GitHub 发布页手动查看？",
+            ):
+                if info.release_url:
+                    webbrowser.open(info.release_url)
+            return
+
+        size_kb = max(1, round(info.asset_size / 1024)) if info.asset_size > 0 else 80
+        running_tip = (
+            "\n⚠ 当前有任务正在运行，更新前会先安全停止并保存今日进度，重启后可继续。\n"
+            if self.orchestrator.is_running()
+            else ""
+        )
+        ok = messagebox.askyesno(
+            f"发现新版本 v{info.latest_version}",
+            f"当前版本：v{info.current_version}  →  最新版本：v{info.latest_version}\n"
+            f"热更新包大小：约 {size_kb} KB（SHA-256 校验 · 保留全部 data 登录态）\n"
+            f"{running_tip}\n"
+            f"更新说明：\n{notes_preview}\n\n"
+            f"是否立即下载并重启完成热更新？",
+        )
+        if not ok:
+            return
+        self._begin_download_and_apply_update(info)
+
+    def _begin_download_and_apply_update(self, info: UpdateInfo) -> None:
+        if self._update_busy or self._exiting:
+            return
+        self._update_busy = True
+        self.update_btn.config(state=tk.DISABLED, text="正在下载更新...")
+        mirror = self.config.update_mirror_url
+        relaunch_args = "--minimized" if self._start_minimized else ""
+
+        def _on_prog(done: int, total: int) -> None:
+            if total > 0:
+                pct = min(100, int(done * 100 / total))
+                self._post_ui(lambda: self.update_btn.config(text=f"下载更新 {pct}%"))
+
+        def _worker() -> None:
+            try:
+                download_and_stage_update(
+                    info,
+                    mirror_or_proxy=mirror,
+                    relaunch_args=relaunch_args,
+                    on_progress=_on_prog,
+                )
+                self._post_ui(self._on_update_staged_ready, info, None)
+            except Exception as exc:
+                self._post_ui(self._on_update_staged_ready, info, str(exc))
+
+        threading.Thread(target=_worker, name="UpdateDownloader", daemon=True).start()
+
+    def _on_update_staged_ready(self, info: UpdateInfo, error: str | None) -> None:
+        self._update_busy = False
+        if self._exiting:
+            return
+        if error:
+            self.update_btn.config(state=tk.NORMAL, text=f"发现新版本 v{info.latest_version}")
+            self.logger.error("下载/校验更新包失败: %s", error)
+            messagebox.showerror("更新失败", f"下载或校验更新包失败：\n{error}")
+            return
+
+        self.logger.info("更新包 v%s 下载并校验通过，正在关闭当前实例并交由原生启动器完成替换重启...", info.latest_version)
+        self.update_btn.config(state=tk.DISABLED, text="正在应用更新...")
+        try:
+            self.scheduler.stop()
+            self.orchestrator.shutdown(timeout=5.0)
+            trigger_launcher_apply_update()
+            self._exit_app()
+        except Exception as exc:
+            self.update_btn.config(state=tk.NORMAL, text=f"发现新版本 v{info.latest_version}")
+            self.logger.error("拉起启动器应用更新失败: %s", exc)
+            messagebox.showerror("更新失败", f"无法启动更新应用器：{exc}")
+
+    def _on_run_completed_from_thread(self) -> None:
+        self._post_ui(self._handle_run_completed)
+
+    def _cancel_auto_exit(self) -> None:
+        if self._auto_exit_after_id is not None:
+            try:
+                self.root.after_cancel(self._auto_exit_after_id)
+            except Exception:
+                pass
+            self._auto_exit_after_id = None
+
+    def _handle_run_completed(self) -> None:
+        if self._exiting or not self.config.exit_after_run:
+            return
+        self._cancel_auto_exit()
+        self.logger.info("已开启「运行完退出软件」，将在 3 秒后自动退出程序...")
+        try:
+            self._auto_exit_after_id = self.root.after(3000, self._execute_auto_exit)
+        except tk.TclError:
+            pass
+
+    def _execute_auto_exit(self) -> None:
+        self._auto_exit_after_id = None
+        if self._exiting or not self.config.exit_after_run:
+            return
+        if self.orchestrator.is_running():
+            return
+        self.logger.info("任务已完成，正在自动退出软件...")
+        self._exit_app()
 
     def _exit_app(self) -> None:
         if self._exiting:
             return
         self._exiting = True
+        self._cancel_auto_exit()
         self.scheduler.stop()
         # Wait cleanly for worker to close dedicated Edge & prune caches (prevents orphan msedge.exe)
         self.orchestrator.shutdown(timeout=5.0)

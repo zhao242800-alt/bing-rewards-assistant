@@ -68,6 +68,7 @@ class RewardsOrchestrator:
         logger: logging.Logger,
         on_snapshot: Callable[[TaskSnapshot], None],
         on_notify: Callable[[str, str], None],
+        on_run_completed: Callable[[], None] | None = None,
     ) -> None:
         self._get_config = get_config
         self.state_store = state_store
@@ -75,6 +76,7 @@ class RewardsOrchestrator:
         self.logger = logger
         self._on_snapshot = on_snapshot
         self._on_notify = on_notify
+        self._on_run_completed = on_run_completed
 
         self._lock = threading.Lock()
         self._browser_op_lock = threading.Lock()
@@ -128,6 +130,10 @@ class RewardsOrchestrator:
                 setattr(self._snapshot, k, v)
             snap = TaskSnapshot(**self._snapshot.__dict__)
         self._on_snapshot(snap)
+
+    def set_on_run_completed(self, callback: Callable[[], None] | None) -> None:
+        """Register callback invoked after a daily run completes and Edge has closed cleanly."""
+        self._on_run_completed = callback
 
     def is_running(self) -> bool:
         return self._worker is not None and self._worker.is_alive()
@@ -508,6 +514,7 @@ class RewardsOrchestrator:
         )
         self.logger.info("===== 开始执行每日任务 (%s) =====", daily.day)
 
+        run_completed = False
         try:
             # Phase 1: Mobile daily check-in & 10 article reads (also snapshots Daily Set, More Activities & PC status)
             daily_set_cards = []
@@ -591,6 +598,7 @@ class RewardsOrchestrator:
                 self.logger.info("今日任务全部完成！%s", summary)
                 self._emit_snapshot(status="COMPLETED", status_detail="今日任务已完成")
                 self._on_notify("必应积分任务完成", summary)
+                run_completed = True
             else:
                 self._emit_snapshot(status="IDLE", status_detail="本轮执行结束")
         except TaskCancelledError:
@@ -620,6 +628,11 @@ class RewardsOrchestrator:
             if self._browser is not None:
                 self._browser.close()
                 self._browser = None
+            if run_completed and not self._stop_event.is_set() and self._on_run_completed is not None:
+                try:
+                    self._on_run_completed()
+                except Exception:
+                    pass
 
     def _sync_card_progress(self, daily: DailyState, prog) -> None:
         """Persist Daily Set & More Activities counts from a DAPI progress snapshot."""

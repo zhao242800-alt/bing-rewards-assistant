@@ -6,16 +6,20 @@ import os
 import shutil
 from pathlib import Path
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
+APP_DIR = Path(__file__).resolve().parent.parent
+PROJECT_ROOT = APP_DIR.parent
 DATA_DIR = PROJECT_ROOT / "data"
 EDGE_PROFILE_DIR = DATA_DIR / "edge_profile"
+UPDATES_DIR = DATA_DIR / "updates"
 LOG_DIR = PROJECT_ROOT / "logs"
 
 CONFIG_PATH = DATA_DIR / "config.json"
 STATE_DB_PATH = DATA_DIR / "state.db"
 TOKEN_PATH = DATA_DIR / "oauth_token.bin"
 LOG_FILE_PATH = LOG_DIR / "bing_rewards.log"
-VBS_LAUNCHER_PATH = PROJECT_ROOT / "启动助手(无黑框).vbs"
+LAUNCHER_PATH = PROJECT_ROOT / "启动助手.vbs"
+VBS_LAUNCHER_PATH = LAUNCHER_PATH
+APPLY_UPDATE_SCRIPT = APP_DIR / "apply_update.py"
 
 
 def ensure_directories() -> None:

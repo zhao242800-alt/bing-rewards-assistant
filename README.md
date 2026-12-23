@@ -295,7 +295,7 @@ pytest app/tests/test_core.py -v
 - **软件内一键轻量源码热更新（~80 KB 秒级更新、零报毒、自动回滚、免重新登录）**：
   - 新增 [version.py](app/src/version.py)、[updater.py](app/src/updater.py) 与纯 Python 热更新执行器 [apply_update.py](app/apply_update.py)（由官方签名 `pythonw.exe` 执行，无任何未签名自编译 `.exe`，杜绝杀软误报与低完整性托盘 `err=5` 问题）；
   - 主控台右上角新增 **「检查更新」** 按钮，参数设置新增「启动时自动检查更新」与「更新镜像/代理」（与必应搜索国内直连隔离）；支持从 GitHub Releases 下载 ~80 KB 源码更新包，经双重 SHA-256 校验与白名单路径安全检查后备份旧代码、原子替换并重启，若新版启动异常则自动回滚至旧版，全程保留 `data/` 登录态；
-  - 新增自动发版模板 [release.workflow.yml](app/release.workflow.yml)（在 GitHub 仓库添加到 `.github/workflows/release.yml` 即可生效）与本地打包脚本 [make_release_bundle.py](app/make_release_bundle.py)，可一键生成热更新包、完整便携包与 `sha256sums.txt`。
+  - 新增 GitHub Actions 自动发版工作流 [release.yml](.github/workflows/release.yml) 与本地打包脚本 [make_release_bundle.py](app/make_release_bundle.py)，推送 `v*` 标签后自动运行单测并发布热更新包、完整便携包与 `sha256sums.txt`。
 - **精简启动脚本与整理目录结构**：移除带黑框 `.bat` 启动脚本，根目录仅保留 `启动助手.vbs` 与 `README.md`，其余程序源码、内置 Python 运行时与测试全部收纳至 `app/`，`data/` 与 `logs/` 留在根目录；开机自启自动将旧路径迁移至 `启动助手.vbs`。
 - **新增「运行完退出软件」与「日志总容量上限」设置项**：
   - 在「参数设置 → 每日随机窗口定时与系统托盘」新增 `运行完退出软件` 开关（默认关闭，`exit_after_run`），每日任务全部完成且专属 Edge 关闭清理完毕 3 秒后自动安全退出；

@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v1.0.1)"
+        description: "Release tag (e.g. v1.0.2)"
         required: true
         type: string
 
@@ -34,11 +34,15 @@ jobs:
 
       - name: Build lightweight source hot-update bundle & full portable ZIP
         shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          $tag = if ($env:EVENT_NAME -eq "workflow_dispatch") { $env:INPUT_TAG } else { $env:REF_NAME }
           $ver = $tag.TrimStart("v", "V")
           python app/make_release_bundle.py --version $ver --out-dir dist --portable
-          echo "RELEASE_TAG=$tag" >> $env:GITHUB_ENV
+          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           Get-ChildItem dist | Format-Table Name, Length -AutoSize
 
       - name: Publish GitHub Release

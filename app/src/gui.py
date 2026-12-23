@@ -29,10 +29,10 @@ from .updater import (
     trigger_launcher_apply_update,
 )
 from .version import APP_VERSION
-from .win_tray import WindowsTrayIcon, apply_tk_window_icon, destroy_hicon
+from .win_tray import WindowsTrayIcon, apply_tk_window_icon, destroy_hicon, is_primary_mouse_button_down
 
-MAX_LOG_LINES_IN_UI = 600
-MAX_LOG_LINES_IN_CENTER = 1500
+MAX_LOG_LINES_IN_UI = 400
+MAX_LOG_LINES_IN_CENTER = 1000
 
 
 class BingRewardsApp:
@@ -72,6 +72,16 @@ class BingRewardsApp:
         self._last_auto_refresh_ts: float = 0.0
         self._update_busy = False
         self._latest_update_info: UpdateInfo | None = None
+        self._resize_after_id: str | None = None
+        self._pending_root_size: tuple[int, int] = (860, 640)
+        self._applied_root_size: tuple[int, int] = (0, 0)
+        self._settings_canvas_w: int = 0
+        self._settings_wrap_w: int = 0
+        self._settings_inner_size: tuple[int, int] = (0, 0)
+        self._settings_wrap_labels: list[ttk.Label] = []
+        self._dash_wrap_w: int = 0
+        self._dash_full_wrap_labels: list[ttk.Label] = []
+        self._dash_card_wrap_labels: list[ttk.Label] = []
 
         # Migrate legacy VBS launcher autostart entry if present, then sync flag with registry
         migrate_legacy_autostart()
@@ -81,8 +91,8 @@ class BingRewardsApp:
         if self._start_minimized:
             self.root.withdraw()
         self.root.title(f"Bing Rewards 自动化助手 v{APP_VERSION}")
-        self.root.geometry("820x620")
-        self.root.minsize(760, 560)
+        self.root.geometry("860x640")
+        self.root.minsize(680, 520)
         self._window_hicon: int | None = None
         if not self._start_minimized:
             self._window_hicon = apply_tk_window_icon(self.root)
@@ -94,6 +104,11 @@ class BingRewardsApp:
             if theme in self._style.theme_names():
                 self._style.theme_use(theme)
                 break
+        root_bg = self._style.lookup("TFrame", "background") or "#F0F0F0"
+        try:
+            self.root.configure(background=root_bg)
+        except tk.TclError:
+            pass
 
         self.orchestrator = orchestrator_factory(
             self.get_config,
@@ -111,8 +126,6 @@ class BingRewardsApp:
         self._build_ui()
         self._load_config_into_widgets()
         self._apply_snapshot(self.orchestrator.get_snapshot())
-        self._refresh_log_center_files()
-        self._refresh_daily_records_table()
 
         self._start_tray()
         self.scheduler.start()
@@ -128,6 +141,7 @@ class BingRewardsApp:
             # Ensure window is shown even if parent launcher passed SW_HIDE
             self.root.deiconify()
             self.root.lift()
+            self.root.after(0, self._sync_body_host_now)
             # Automatically refresh points info right after window opens
             self.root.after(400, self._auto_refresh_points)
             if self.config.auto_check_update:
@@ -179,7 +193,14 @@ class BingRewardsApp:
         default_font = ("Microsoft YaHei UI", 9)
         self.root.option_add("*Font", default_font)
 
-        self.notebook = ttk.Notebook(self.root)
+        # Single placed host frame decouples live window drag-resize from synchronous
+        # Tk/Win32 child HWND relayout (~10x lower CPU during drag, zero flicker).
+        self._body_host = ttk.Frame(self.root)
+        self._body_host.place(x=0, y=0, width=self._pending_root_size[0], height=self._pending_root_size[1])
+        self._applied_root_size = self._pending_root_size
+        self.root.bind("<Configure>", self._on_root_configure, add="+")
+
+        self.notebook = ttk.Notebook(self._body_host)
         self.notebook.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
 
         self.dashboard_tab = ttk.Frame(self.notebook, padding=10)
@@ -193,6 +214,80 @@ class BingRewardsApp:
         self._build_dashboard_tab()
         self._build_log_center_tab()
         self._build_settings_tab()
+        self.dashboard_tab.bind("<Configure>", self._on_dashboard_configure, add="+")
+
+    def _on_root_configure(self, event: tk.Event) -> None:
+        if event.widget is not self.root:
+            return
+        w, h = int(event.width), int(event.height)
+        if w < 200 or h < 200:
+            return
+        if (w, h) == self._pending_root_size:
+            return
+        self._pending_root_size = (w, h)
+        if self._resize_after_id is not None:
+            try:
+                self.root.after_cancel(self._resize_after_id)
+            except tk.TclError:
+                pass
+        # Coalesce rapid WM_SIZE drag frames; wait for mouse release before heavy reflow
+        self._resize_after_id = self.root.after(25, self._apply_pending_root_resize)
+
+    def _apply_pending_root_resize(self) -> None:
+        self._resize_after_id = None
+        if self._exiting:
+            return
+        w, h = self._pending_root_size
+        if w < 200 or h < 200 or (w, h) == self._applied_root_size:
+            return
+        if is_primary_mouse_button_down():
+            # Keep outer window drag at native 120+ FPS while mouse button is held down;
+            # snap inner layout immediately once button is released.
+            self._resize_after_id = self.root.after(25, self._apply_pending_root_resize)
+            return
+        self._applied_root_size = (w, h)
+        try:
+            self._body_host.place_configure(width=w, height=h)
+        except tk.TclError:
+            pass
+
+    def _sync_body_host_now(self) -> None:
+        if self._resize_after_id is not None:
+            try:
+                self.root.after_cancel(self._resize_after_id)
+            except tk.TclError:
+                pass
+            self._resize_after_id = None
+        try:
+            w = self.root.winfo_width()
+            h = self.root.winfo_height()
+        except tk.TclError:
+            return
+        if w >= 200 and h >= 200:
+            self._pending_root_size = (w, h)
+            self._applied_root_size = (w, h)
+            try:
+                self._body_host.place_configure(width=w, height=h)
+            except tk.TclError:
+                pass
+
+    def _on_dashboard_configure(self, event: tk.Event) -> None:
+        w = int(event.width)
+        if w < 200 or abs(w - self._dash_wrap_w) < 8:
+            return
+        self._dash_wrap_w = w
+        full_wrap = max(240, w - 48)
+        card_wrap = max(140, (w - 64) // 2)
+        for lbl in self._dash_full_wrap_labels:
+            try:
+                lbl.configure(wraplength=full_wrap)
+            except tk.TclError:
+                pass
+        for lbl in self._dash_card_wrap_labels:
+            try:
+                lbl.configure(wraplength=card_wrap)
+            except tk.TclError:
+                pass
 
     def _build_dashboard_tab(self) -> None:
         # Top status bar
@@ -234,21 +329,25 @@ class BingRewardsApp:
         ).pack(side=tk.RIGHT)
 
         self.detail_var = tk.StringVar(value="等待启动")
-        ttk.Label(top_frame, textvariable=self.detail_var, foreground="#333333").pack(
-            anchor=tk.W, pady=(4, 0)
+        detail_lbl = ttk.Label(
+            top_frame, textvariable=self.detail_var, foreground="#333333", wraplength=720, justify=tk.LEFT
         )
+        detail_lbl.pack(anchor=tk.W, fill=tk.X, pady=(4, 0))
+        self._dash_full_wrap_labels.append(detail_lbl)
 
         # Progress cards (2x2 grid: PC Search | Daily Set Cards | Mobile Check-in | Mobile Read)
         cards_frame = ttk.Frame(self.dashboard_tab)
         cards_frame.pack(fill=tk.X, pady=(0, 8))
-        cards_frame.columnconfigure(0, weight=1)
-        cards_frame.columnconfigure(1, weight=1)
+        cards_frame.columnconfigure(0, weight=1, uniform="dash_cards")
+        cards_frame.columnconfigure(1, weight=1, uniform="dash_cards")
 
         # Card 1: PC Search
         pc_card = ttk.LabelFrame(cards_frame, text="PC 搜索进度", padding=8)
         pc_card.grid(row=0, column=0, sticky="nsew", padx=(0, 4), pady=(0, 6))
         self.pc_prog_text = tk.StringVar(value="0 / 60 分 (已搜 0 次)")
-        ttk.Label(pc_card, textvariable=self.pc_prog_text).pack(anchor=tk.W)
+        pc_lbl = ttk.Label(pc_card, textvariable=self.pc_prog_text, wraplength=340, justify=tk.LEFT)
+        pc_lbl.pack(anchor=tk.W, fill=tk.X)
+        self._dash_card_wrap_labels.append(pc_lbl)
         self.pc_progressbar = ttk.Progressbar(pc_card, maximum=60, value=0)
         self.pc_progressbar.pack(fill=tk.X, pady=(6, 0))
 
@@ -256,7 +355,9 @@ class BingRewardsApp:
         daily_set_card = ttk.LabelFrame(cards_frame, text="每日任务与更多活动", padding=8)
         daily_set_card.grid(row=0, column=1, sticky="nsew", padx=(4, 0), pady=(0, 6))
         self.daily_set_text = tk.StringVar(value="每日集 0/3 (0/30分) · 更多活动 0/0")
-        ttk.Label(daily_set_card, textvariable=self.daily_set_text).pack(anchor=tk.W)
+        daily_lbl = ttk.Label(daily_set_card, textvariable=self.daily_set_text, wraplength=340, justify=tk.LEFT)
+        daily_lbl.pack(anchor=tk.W, fill=tk.X)
+        self._dash_card_wrap_labels.append(daily_lbl)
         self.daily_set_progressbar = ttk.Progressbar(daily_set_card, maximum=30, value=0)
         self.daily_set_progressbar.pack(fill=tk.X, pady=(6, 0))
 
@@ -264,30 +365,38 @@ class BingRewardsApp:
         checkin_card = ttk.LabelFrame(cards_frame, text="移动端每日签到", padding=8)
         checkin_card.grid(row=1, column=0, sticky="nsew", padx=(0, 4))
         self.checkin_text = tk.StringVar(value="状态：未完成")
-        self.checkin_label = ttk.Label(checkin_card, textvariable=self.checkin_text)
-        self.checkin_label.pack(anchor=tk.W)
+        self.checkin_label = ttk.Label(checkin_card, textvariable=self.checkin_text, wraplength=340, justify=tk.LEFT)
+        self.checkin_label.pack(anchor=tk.W, fill=tk.X)
+        self._dash_card_wrap_labels.append(self.checkin_label)
         self.oauth_state_text = tk.StringVar(value="OAuth：未授权")
-        ttk.Label(checkin_card, textvariable=self.oauth_state_text, foreground="#666666").pack(
-            anchor=tk.W, pady=(6, 0)
+        oauth_lbl = ttk.Label(
+            checkin_card, textvariable=self.oauth_state_text, foreground="#666666", wraplength=340, justify=tk.LEFT
         )
+        oauth_lbl.pack(anchor=tk.W, fill=tk.X, pady=(6, 0))
+        self._dash_card_wrap_labels.append(oauth_lbl)
 
         # Card 4: Mobile 10 Reads
         read_card = ttk.LabelFrame(cards_frame, text="移动端阅读 (10次)", padding=8)
         read_card.grid(row=1, column=1, sticky="nsew", padx=(4, 0))
         self.read_prog_text = tk.StringVar(value="0 / 10 次 (0 / 30 分)")
-        ttk.Label(read_card, textvariable=self.read_prog_text).pack(anchor=tk.W)
+        read_lbl = ttk.Label(read_card, textvariable=self.read_prog_text, wraplength=340, justify=tk.LEFT)
+        read_lbl.pack(anchor=tk.W, fill=tk.X)
+        self._dash_card_wrap_labels.append(read_lbl)
         self.read_progressbar = ttk.Progressbar(read_card, maximum=30, value=0)
         self.read_progressbar.pack(fill=tk.X, pady=(6, 0))
 
         # Intervention warning banner (hidden unless needed)
         self.intervention_frame = ttk.LabelFrame(self.dashboard_tab, text="⚠ 需要人工处理", padding=8)
         self.intervention_msg_var = tk.StringVar(value="")
-        ttk.Label(
+        inter_lbl = ttk.Label(
             self.intervention_frame,
             textvariable=self.intervention_msg_var,
             foreground="#B00020",
-            wraplength=740,
-        ).pack(anchor=tk.W)
+            wraplength=700,
+            justify=tk.LEFT,
+        )
+        inter_lbl.pack(anchor=tk.W, fill=tk.X)
+        self._dash_full_wrap_labels.append(inter_lbl)
         inter_btns = ttk.Frame(self.intervention_frame)
         inter_btns.pack(fill=tk.X, pady=(6, 0))
         ttk.Button(
@@ -306,33 +415,38 @@ class BingRewardsApp:
             command=self._on_oauth_clicked,
         ).pack(side=tk.LEFT)
 
-        # Action button bar
-        btn_frame = ttk.Frame(self.dashboard_tab)
-        btn_frame.pack(fill=tk.X, pady=(0, 8))
+        # Action button bar (2 compact rows so buttons never clip at small window widths)
+        self._action_bar = ttk.Frame(self.dashboard_tab)
+        self._action_bar.pack(fill=tk.X, pady=(0, 8))
 
-        self.start_btn = ttk.Button(btn_frame, text="开始执行", command=self._on_start_clicked, width=11)
+        btn_row1 = ttk.Frame(self._action_bar)
+        btn_row1.pack(fill=tk.X, pady=(0, 4))
+        self.start_btn = ttk.Button(btn_row1, text="开始执行", command=self._on_start_clicked, width=11)
         self.start_btn.pack(side=tk.LEFT, padx=(0, 6))
 
         self.pause_btn = ttk.Button(
-            btn_frame, text="暂停", command=self._on_pause_clicked, width=9, state=tk.DISABLED
+            btn_row1, text="暂停", command=self._on_pause_clicked, width=9, state=tk.DISABLED
         )
         self.pause_btn.pack(side=tk.LEFT, padx=(0, 6))
 
         self.stop_btn = ttk.Button(
-            btn_frame, text="停止", command=self._on_stop_clicked, width=9, state=tk.DISABLED
+            btn_row1, text="停止", command=self._on_stop_clicked, width=9, state=tk.DISABLED
         )
-        self.stop_btn.pack(side=tk.LEFT, padx=(0, 14))
+        self.stop_btn.pack(side=tk.LEFT, padx=(0, 6))
 
-        ttk.Button(btn_frame, text="登录专属 Edge", command=self._on_manual_login_clicked).pack(
+        ttk.Button(btn_row1, text="最小化到托盘", command=self._hide_to_tray).pack(side=tk.RIGHT)
+
+        btn_row2 = ttk.Frame(self._action_bar)
+        btn_row2.pack(fill=tk.X)
+        ttk.Button(btn_row2, text="登录专属 Edge", command=self._on_manual_login_clicked).pack(
             side=tk.LEFT, padx=(0, 6)
         )
-        ttk.Button(btn_frame, text="授权移动端 OAuth", command=self._on_oauth_clicked).pack(
+        ttk.Button(btn_row2, text="授权移动端 OAuth", command=self._on_oauth_clicked).pack(
             side=tk.LEFT, padx=(0, 6)
         )
-        ttk.Button(btn_frame, text="刷新全部积分", command=lambda: self._auto_refresh_points(force=True)).pack(
+        ttk.Button(btn_row2, text="刷新全部积分", command=lambda: self._auto_refresh_points(force=True)).pack(
             side=tk.LEFT, padx=(0, 6)
         )
-        ttk.Button(btn_frame, text="最小化到托盘", command=self._hide_to_tray).pack(side=tk.RIGHT)
 
         # Live logs
         log_frame = ttk.LabelFrame(self.dashboard_tab, text="实时运行日志（自动轮转保存至 logs/bing_rewards.log）", padding=6)
@@ -342,8 +456,9 @@ class BingRewardsApp:
             log_frame,
             wrap=tk.WORD,
             state=tk.DISABLED,
-            font=("Consolas", 9),
-            height=14,
+            font=("Microsoft YaHei UI", 9),
+            width=20,
+            height=12,
         )
         self.log_text.pack(fill=tk.BOTH, expand=True)
         self.log_text.tag_configure("WARNING", foreground="#B26A00")
@@ -366,9 +481,9 @@ class BingRewardsApp:
         ttk.Label(bar1, text="日志文件:").pack(side=tk.LEFT)
         self.var_log_file = tk.StringVar(value=LOG_FILE_PATH.name)
         self.log_file_combo = ttk.Combobox(
-            bar1, textvariable=self.var_log_file, state="readonly", width=22
+            bar1, textvariable=self.var_log_file, state="readonly", width=18
         )
-        self.log_file_combo.pack(side=tk.LEFT, padx=(4, 10))
+        self.log_file_combo.pack(side=tk.LEFT, padx=(4, 8))
         self.log_file_combo.bind("<<ComboboxSelected>>", lambda _e: self._reload_log_center_view())
 
         ttk.Label(bar1, text="级别:").pack(side=tk.LEFT)
@@ -378,20 +493,20 @@ class BingRewardsApp:
             textvariable=self.var_log_level,
             values=["ALL", "INFO", "WARNING", "ERROR"],
             state="readonly",
-            width=10,
+            width=8,
         )
-        level_combo.pack(side=tk.LEFT, padx=(4, 10))
+        level_combo.pack(side=tk.LEFT, padx=(4, 8))
         level_combo.bind("<<ComboboxSelected>>", lambda _e: self._reload_log_center_view())
 
         ttk.Label(bar1, text="关键词:").pack(side=tk.LEFT)
         self.var_log_keyword = tk.StringVar(value="")
-        kw_entry = ttk.Entry(bar1, textvariable=self.var_log_keyword, width=20)
+        kw_entry = ttk.Entry(bar1, textvariable=self.var_log_keyword, width=10)
         kw_entry.pack(side=tk.LEFT, padx=(4, 6), fill=tk.X, expand=True)
         kw_entry.bind("<Return>", lambda _e: self._reload_log_center_view())
-        ttk.Button(bar1, text="筛选", command=self._reload_log_center_view, width=7).pack(
+        ttk.Button(bar1, text="筛选", command=self._reload_log_center_view, width=6).pack(
             side=tk.LEFT, padx=(0, 4)
         )
-        ttk.Button(bar1, text="刷新", command=self._refresh_log_center_files, width=7).pack(side=tk.LEFT)
+        ttk.Button(bar1, text="刷新", command=self._refresh_log_center_files, width=6).pack(side=tk.LEFT)
 
         bar2 = ttk.Frame(run_log_tab)
         bar2.pack(fill=tk.X, pady=(0, 6))
@@ -399,10 +514,10 @@ class BingRewardsApp:
         ttk.Button(bar2, text="打开日志目录", command=self._open_log_dir).pack(side=tk.LEFT, padx=(0, 6))
         ttk.Button(bar2, text="导出当前日志", command=self._export_current_log).pack(side=tk.LEFT, padx=(0, 6))
         ttk.Button(bar2, text="复制筛选结果", command=self._copy_filtered_logs).pack(side=tk.LEFT, padx=(0, 6))
-        ttk.Button(bar2, text="清空显示", command=self._clear_log_center_display).pack(side=tk.LEFT, padx=(0, 12))
+        ttk.Button(bar2, text="清空显示", command=self._clear_log_center_display).pack(side=tk.LEFT, padx=(0, 10))
 
         self.var_log_autoscroll = tk.BooleanVar(value=True)
-        ttk.Checkbutton(bar2, text="自动滚动到底部", variable=self.var_log_autoscroll).pack(side=tk.LEFT)
+        ttk.Checkbutton(bar2, text="自动滚动", variable=self.var_log_autoscroll).pack(side=tk.LEFT)
 
         self.log_center_count_var = tk.StringVar(value="共 0 行")
         ttk.Label(bar2, textvariable=self.log_center_count_var, foreground="#666666").pack(side=tk.RIGHT)
@@ -411,7 +526,8 @@ class BingRewardsApp:
             run_log_tab,
             wrap=tk.WORD,
             state=tk.DISABLED,
-            font=("Consolas", 9),
+            font=("Microsoft YaHei UI", 9),
+            width=20,
         )
         self.log_center_text.pack(fill=tk.BOTH, expand=True)
         self.log_center_text.tag_configure("WARNING", foreground="#B26A00")
@@ -434,28 +550,32 @@ class BingRewardsApp:
 
         table_frame = ttk.Frame(daily_rec_tab)
         table_frame.pack(fill=tk.BOTH, expand=True)
+        table_frame.rowconfigure(0, weight=1)
+        table_frame.columnconfigure(0, weight=1)
 
         cols = ("day", "status", "pc", "searches", "daily_set", "desktop", "checkin", "read", "updated")
         self.daily_tree = ttk.Treeview(table_frame, columns=cols, show="headings", height=16)
         headings = [
-            ("day", "日期", 88),
-            ("status", "完成状态", 74),
-            ("pc", "PC 搜索", 82),
-            ("searches", "次数", 54),
-            ("daily_set", "每日任务/活动", 115),
-            ("desktop", "桌面任务", 68),
-            ("checkin", "移动签到", 72),
-            ("read", "移动阅读", 102),
-            ("updated", "最后更新", 122),
+            ("day", "日期", 84),
+            ("status", "完成状态", 72),
+            ("pc", "PC 搜索", 76),
+            ("searches", "次数", 52),
+            ("daily_set", "每日任务/活动", 118),
+            ("desktop", "桌面任务", 66),
+            ("checkin", "移动签到", 68),
+            ("read", "移动阅读", 98),
+            ("updated", "最后更新", 116),
         ]
         for col_id, col_label, col_width in headings:
             self.daily_tree.heading(col_id, text=col_label)
-            self.daily_tree.column(col_id, width=col_width, anchor=tk.CENTER)
+            self.daily_tree.column(col_id, width=col_width, minwidth=48, anchor=tk.CENTER)
 
-        tree_scroll = ttk.Scrollbar(table_frame, orient="vertical", command=self.daily_tree.yview)
-        self.daily_tree.configure(yscrollcommand=tree_scroll.set)
-        self.daily_tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        tree_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        tree_scroll_y = ttk.Scrollbar(table_frame, orient="vertical", command=self.daily_tree.yview)
+        tree_scroll_x = ttk.Scrollbar(table_frame, orient="horizontal", command=self.daily_tree.xview)
+        self.daily_tree.configure(yscrollcommand=tree_scroll_y.set, xscrollcommand=tree_scroll_x.set)
+        self.daily_tree.grid(row=0, column=0, sticky="nsew")
+        tree_scroll_y.grid(row=0, column=1, sticky="ns")
+        tree_scroll_x.grid(row=1, column=0, sticky="ew")
         self.daily_tree.tag_configure("done", foreground="#107C10")
 
     def _on_main_tab_changed(self, _event=None) -> None:
@@ -477,17 +597,16 @@ class BingRewardsApp:
         path = LOG_DIR / filename
         level = self.var_log_level.get() or "ALL"
         keyword = self.var_log_keyword.get().strip()
-        lines = read_and_filter_log(path, level=level, keyword=keyword, max_lines=1500)
+        lines = read_and_filter_log(path, level=level, keyword=keyword, max_lines=MAX_LOG_LINES_IN_CENTER)
         self._log_center_lines = lines
 
         self.log_center_text.config(state=tk.NORMAL)
         self.log_center_text.delete("1.0", tk.END)
-        for rec_level, line in lines:
-            tag = rec_level if rec_level in ("WARNING", "ERROR", "CRITICAL") else ""
-            if tag:
-                self.log_center_text.insert(tk.END, line + "\n", tag)
-            else:
-                self.log_center_text.insert(tk.END, line + "\n")
+        if lines:
+            self.log_center_text.insert("1.0", "\n".join(line for _, line in lines) + "\n")
+            for idx, (rec_level, _line) in enumerate(lines, start=1):
+                if rec_level in ("WARNING", "ERROR", "CRITICAL"):
+                    self.log_center_text.tag_add(rec_level, f"{idx}.0", f"{idx}.end")
 
         if keyword:
             self._highlight_keyword_in_log_center(keyword)
@@ -643,16 +762,43 @@ class BingRewardsApp:
         canvas = tk.Canvas(scroll_container, highlightthickness=0)
         scrollbar = ttk.Scrollbar(scroll_container, orient="vertical", command=canvas.yview)
         inner = ttk.Frame(canvas, padding=(4, 4, 12, 8))
-
-        inner.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
         win_id = canvas.create_window((0, 0), window=inner, anchor="nw")
-        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(win_id, width=e.width))
         canvas.configure(yscrollcommand=scrollbar.set)
+
+        def _on_inner_configure(e: tk.Event) -> None:
+            size = (int(e.width), int(e.height))
+            if size != self._settings_inner_size:
+                self._settings_inner_size = size
+                canvas.configure(scrollregion=(0, 0, size[0], size[1]))
+
+        def _on_canvas_configure(e: tk.Event) -> None:
+            w = int(e.width)
+            if w <= 1 or w == self._settings_canvas_w:
+                return
+            self._settings_canvas_w = w
+            canvas.itemconfigure(win_id, width=w)
+            if abs(w - self._settings_wrap_w) >= 8:
+                self._settings_wrap_w = w
+                wrap = max(240, w - 52)
+                for lbl in self._settings_wrap_labels:
+                    try:
+                        lbl.configure(wraplength=wrap)
+                    except tk.TclError:
+                        pass
+
+        inner.bind("<Configure>", _on_inner_configure)
+        canvas.bind("<Configure>", _on_canvas_configure)
 
         canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
         self._settings_canvas = canvas
         self.root.bind_all("<MouseWheel>", self._on_settings_mousewheel, add="+")
+
+        def _add_hint(parent: tk.Widget, text: str, pady: tuple[int, int] = (0, 4)) -> ttk.Label:
+            lbl = ttk.Label(parent, text=text, foreground="#666666", wraplength=620, justify=tk.LEFT)
+            lbl.pack(anchor=tk.W, fill=tk.X, pady=pady)
+            self._settings_wrap_labels.append(lbl)
+            return lbl
 
         # Group 1: Tasks & Targets
         g1 = ttk.LabelFrame(inner, text="任务范围与每日目标", padding=8)
@@ -675,20 +821,22 @@ class BingRewardsApp:
 
         grid1 = ttk.Frame(g1)
         grid1.pack(fill=tk.X)
-        ttk.Label(grid1, text="PC 目标上限积分 (0=自动读取官方上限):").grid(row=0, column=0, sticky=tk.W, pady=3)
+        ttk.Label(grid1, text="PC 目标上限积分:").grid(row=0, column=0, sticky=tk.W, pady=3)
         self.var_pc_override = tk.StringVar()
-        ttk.Entry(grid1, textvariable=self.var_pc_override, width=10).grid(row=0, column=1, sticky=tk.W, padx=(6, 18))
+        ttk.Entry(grid1, textvariable=self.var_pc_override, width=8).grid(row=0, column=1, sticky=tk.W, padx=(6, 8))
+        ttk.Label(grid1, text="0 = 自动读取官方上限", foreground="#666666").grid(row=0, column=2, sticky=tk.W, pady=3)
 
-        ttk.Label(grid1, text="移动端阅读目标次数:").grid(row=0, column=2, sticky=tk.W, pady=3)
+        ttk.Label(grid1, text="移动端阅读目标次数:").grid(row=1, column=0, sticky=tk.W, pady=3)
         self.var_read_target = tk.StringVar()
-        ttk.Entry(grid1, textvariable=self.var_read_target, width=8).grid(row=0, column=3, sticky=tk.W, padx=6)
+        ttk.Entry(grid1, textvariable=self.var_read_target, width=8).grid(row=1, column=1, sticky=tk.W, padx=(6, 8))
+        ttk.Label(grid1, text="默认 10 次 (共 30 分)", foreground="#666666").grid(row=1, column=2, sticky=tk.W, pady=3)
 
         self.var_random_slack = tk.BooleanVar()
         ttk.Checkbutton(
-            grid1,
+            g1,
             text="开启防风控随机留白（偶尔少搜 1–2 次，不每天拉满）",
             variable=self.var_random_slack,
-        ).grid(row=1, column=0, columnspan=4, sticky=tk.W, pady=(4, 0))
+        ).pack(anchor=tk.W, pady=(4, 0))
 
         # Group 2: Cooldown & Humanization
         g2 = ttk.LabelFrame(inner, text="防风控节奏与冷却休眠（默认 5–8 分钟）", padding=8)
@@ -705,36 +853,43 @@ class BingRewardsApp:
             state="readonly",
             width=14,
         )
-        cb_cooldown.grid(row=0, column=1, sticky=tk.W, padx=(6, 16))
+        cb_cooldown.grid(row=0, column=1, columnspan=3, sticky=tk.W, padx=6)
         cb_cooldown.bind("<MouseWheel>", self._on_settings_mousewheel)
-        ttk.Label(grid2, text="adaptive=连续不加分触发 / fixed_batch=固定分批", foreground="#666666").grid(
-            row=0, column=2, columnspan=3, sticky=tk.W
-        )
 
-        ttk.Label(grid2, text="自动休眠时长 (分钟):").grid(row=1, column=0, sticky=tk.W, pady=3)
+        cd_hint = ttk.Label(
+            grid2,
+            text="adaptive = 连续不加分触发冷却 / fixed_batch = 固定每批次数后冷却",
+            foreground="#666666",
+            wraplength=620,
+            justify=tk.LEFT,
+        )
+        cd_hint.grid(row=1, column=0, columnspan=4, sticky=tk.W, pady=(0, 4))
+        self._settings_wrap_labels.append(cd_hint)
+
+        ttk.Label(grid2, text="自动休眠时长 (分钟):").grid(row=2, column=0, sticky=tk.W, pady=3)
         self.var_cd_min = tk.StringVar()
         self.var_cd_max = tk.StringVar()
-        ttk.Entry(grid2, textvariable=self.var_cd_min, width=6).grid(row=1, column=1, sticky=tk.W, padx=6)
-        ttk.Label(grid2, text="至").grid(row=1, column=2, sticky=tk.W)
-        ttk.Entry(grid2, textvariable=self.var_cd_max, width=6).grid(row=1, column=3, sticky=tk.W, padx=6)
+        ttk.Entry(grid2, textvariable=self.var_cd_min, width=6).grid(row=2, column=1, sticky=tk.W, padx=6)
+        ttk.Label(grid2, text="至").grid(row=2, column=2, sticky=tk.W)
+        ttk.Entry(grid2, textvariable=self.var_cd_max, width=6).grid(row=2, column=3, sticky=tk.W, padx=6)
 
-        ttk.Label(grid2, text="连续不加分阈值 / 固定每批次数:").grid(row=2, column=0, sticky=tk.W, pady=3)
+        ttk.Label(grid2, text="连续不加分阈值 / 固定每批次数:").grid(row=3, column=0, sticky=tk.W, pady=3)
         self.var_stagnant = tk.StringVar()
         self.var_batch_size = tk.StringVar()
-        ttk.Entry(grid2, textvariable=self.var_stagnant, width=6).grid(row=2, column=1, sticky=tk.W, padx=6)
-        ttk.Label(grid2, text="/").grid(row=2, column=2, sticky=tk.W)
-        ttk.Entry(grid2, textvariable=self.var_batch_size, width=6).grid(row=2, column=3, sticky=tk.W, padx=6)
+        ttk.Entry(grid2, textvariable=self.var_stagnant, width=6).grid(row=3, column=1, sticky=tk.W, padx=6)
+        ttk.Label(grid2, text="/").grid(row=3, column=2, sticky=tk.W)
+        ttk.Entry(grid2, textvariable=self.var_batch_size, width=6).grid(row=3, column=3, sticky=tk.W, padx=6)
 
-        ttk.Label(grid2, text="PC 搜索间隔 (秒):").grid(row=3, column=0, sticky=tk.W, pady=3)
+        ttk.Label(grid2, text="PC 搜索间隔 (秒):").grid(row=4, column=0, sticky=tk.W, pady=3)
         self.var_s_min = tk.StringVar()
         self.var_s_max = tk.StringVar()
-        ttk.Entry(grid2, textvariable=self.var_s_min, width=6).grid(row=3, column=1, sticky=tk.W, padx=6)
-        ttk.Label(grid2, text="至").grid(row=3, column=2, sticky=tk.W)
-        ttk.Entry(grid2, textvariable=self.var_s_max, width=6).grid(row=3, column=3, sticky=tk.W, padx=6)
+        ttk.Entry(grid2, textvariable=self.var_s_min, width=6).grid(row=4, column=1, sticky=tk.W, padx=6)
+        ttk.Label(grid2, text="至").grid(row=4, column=2, sticky=tk.W)
+        ttk.Entry(grid2, textvariable=self.var_s_max, width=6).grid(row=4, column=3, sticky=tk.W, padx=6)
 
-        ttk.Label(grid2, text="随机点击结果概率 (0–1):").grid(row=4, column=0, sticky=tk.W, pady=3)
+        ttk.Label(grid2, text="随机点击结果概率 (0–1):").grid(row=5, column=0, sticky=tk.W, pady=3)
         self.var_click_prob = tk.StringVar()
-        ttk.Entry(grid2, textvariable=self.var_click_prob, width=8).grid(row=4, column=1, sticky=tk.W, padx=6)
+        ttk.Entry(grid2, textvariable=self.var_click_prob, width=8).grid(row=5, column=1, sticky=tk.W, padx=6)
 
         # Group 3: Schedule & Autostart
         g3 = ttk.LabelFrame(inner, text="每日随机窗口定时与系统托盘", padding=8)
@@ -750,13 +905,13 @@ class BingRewardsApp:
 
         row_s1 = ttk.Frame(g3)
         row_s1.pack(fill=tk.X, pady=2)
-        ttk.Checkbutton(row_s1, text="开启每日随机窗口自动运行", variable=self.var_sched_enabled).pack(side=tk.LEFT, padx=(0, 14))
+        ttk.Checkbutton(row_s1, text="开启每日随机窗口自动运行", variable=self.var_sched_enabled).pack(side=tk.LEFT, padx=(0, 12))
         ttk.Label(row_s1, text="窗口:").pack(side=tk.LEFT)
         self.var_win_start = tk.StringVar()
         self.var_win_end = tk.StringVar()
-        ttk.Entry(row_s1, textvariable=self.var_win_start, width=7).pack(side=tk.LEFT, padx=4)
+        ttk.Entry(row_s1, textvariable=self.var_win_start, width=6).pack(side=tk.LEFT, padx=4)
         ttk.Label(row_s1, text="–").pack(side=tk.LEFT)
-        ttk.Entry(row_s1, textvariable=self.var_win_end, width=7).pack(side=tk.LEFT, padx=4)
+        ttk.Entry(row_s1, textvariable=self.var_win_end, width=6).pack(side=tk.LEFT, padx=4)
 
         row_s2 = ttk.Frame(g3)
         row_s2.pack(fill=tk.X, pady=2)
@@ -764,27 +919,26 @@ class BingRewardsApp:
         self.var_catchup_delay = tk.StringVar()
         ttk.Entry(row_s2, textvariable=self.var_catchup_delay, width=5).pack(side=tk.LEFT, padx=6)
 
-        row_s3 = ttk.Frame(g3)
-        row_s3.pack(fill=tk.X, pady=(4, 0))
-        ttk.Checkbutton(row_s3, text="开机自启（静默最小化到托盘）", variable=self.var_autostart).pack(side=tk.LEFT, padx=(0, 14))
-        ttk.Checkbutton(row_s3, text="点关闭按钮时隐藏到托盘", variable=self.var_minimize_close).pack(side=tk.LEFT, padx=(0, 14))
-        ttk.Checkbutton(row_s3, text="窗口置顶", variable=self.var_topmost).pack(side=tk.LEFT)
-
-        row_s4 = ttk.Frame(g3)
-        row_s4.pack(fill=tk.X, pady=(4, 0))
-        ttk.Checkbutton(
-            row_s4,
-            text="运行完退出软件（每日任务全部完成后自动退出程序）",
-            variable=self.var_exit_after_run,
-        ).pack(side=tk.LEFT, padx=(0, 14))
-        ttk.Checkbutton(
-            row_s4,
-            text="启动时自动检查更新",
-            variable=self.var_auto_check_update,
-        ).pack(side=tk.LEFT)
+        grid_s_opts = ttk.Frame(g3)
+        grid_s_opts.pack(fill=tk.X, pady=(4, 0))
+        ttk.Checkbutton(grid_s_opts, text="开机自启（静默最小化到托盘）", variable=self.var_autostart).grid(
+            row=0, column=0, sticky=tk.W, padx=(0, 16), pady=2
+        )
+        ttk.Checkbutton(grid_s_opts, text="点关闭按钮时隐藏到托盘", variable=self.var_minimize_close).grid(
+            row=0, column=1, sticky=tk.W, pady=2
+        )
+        ttk.Checkbutton(grid_s_opts, text="运行完退出软件（完成后自动退出）", variable=self.var_exit_after_run).grid(
+            row=1, column=0, sticky=tk.W, padx=(0, 16), pady=2
+        )
+        ttk.Checkbutton(grid_s_opts, text="启动时自动检查更新", variable=self.var_auto_check_update).grid(
+            row=1, column=1, sticky=tk.W, pady=2
+        )
+        ttk.Checkbutton(grid_s_opts, text="窗口置顶", variable=self.var_topmost).grid(
+            row=2, column=0, sticky=tk.W, pady=2
+        )
 
         row_s5 = ttk.Frame(g3)
-        row_s5.pack(fill=tk.X, pady=(6, 0))
+        row_s5.pack(fill=tk.X, pady=(6, 2))
         ttk.Label(row_s5, text="日志总容量上限 (MB):").pack(side=tk.LEFT)
         self.var_log_max_mb = tk.StringVar()
         cb_log_mb = ttk.Combobox(
@@ -793,13 +947,9 @@ class BingRewardsApp:
             values=["2", "5", "10", "20", "50", "100"],
             width=8,
         )
-        cb_log_mb.pack(side=tk.LEFT, padx=(6, 10))
+        cb_log_mb.pack(side=tk.LEFT, padx=(6, 0))
         cb_log_mb.bind("<MouseWheel>", self._on_settings_mousewheel)
-        ttk.Label(
-            row_s5,
-            text="可下拉选择或手动输入 1–500 MB，超出上限后自动滚动清理旧日志",
-            foreground="#666666",
-        ).pack(side=tk.LEFT)
+        _add_hint(g3, "可下拉选择或手动输入 1–500 MB，超出上限后自动滚动清理旧日志", pady=(0, 2))
 
         # Group 4: Browser, Network, Custom Keywords
         g4 = ttk.LabelFrame(inner, text="Edge 路径、国内直连与自定义搜索词", padding=8)
@@ -809,11 +959,11 @@ class BingRewardsApp:
         row_b.pack(fill=tk.X, pady=2)
         ttk.Label(row_b, text="Edge 路径 (留空自动检测):").pack(side=tk.LEFT)
         self.var_edge_path = tk.StringVar()
-        ttk.Entry(row_b, textvariable=self.var_edge_path, width=48).pack(side=tk.LEFT, padx=6, fill=tk.X, expand=True)
+        ttk.Entry(row_b, textvariable=self.var_edge_path, width=18).pack(side=tk.LEFT, padx=6, fill=tk.X, expand=True)
         ttk.Button(row_b, text="浏览...", command=self._browse_edge).pack(side=tk.LEFT)
 
         row_wm = ttk.Frame(g4)
-        row_wm.pack(fill=tk.X, pady=(4, 2))
+        row_wm.pack(fill=tk.X, pady=(6, 2))
         ttk.Label(row_wm, text="Edge 窗口模式:").pack(side=tk.LEFT)
         self.var_edge_window_mode = tk.StringVar()
         cb_edge_mode = ttk.Combobox(
@@ -823,36 +973,35 @@ class BingRewardsApp:
             state="readonly",
             width=14,
         )
-        cb_edge_mode.pack(side=tk.LEFT, padx=(6, 10))
+        cb_edge_mode.pack(side=tk.LEFT, padx=(6, 0))
         cb_edge_mode.bind("<MouseWheel>", self._on_settings_mousewheel)
-        ttk.Label(
-            row_wm,
-            text="minimized=最小化后台不抢焦点 / small_corner=右下角小窗 / normal=正常大窗",
-            foreground="#666666",
-        ).pack(side=tk.LEFT)
+        _add_hint(g4, "minimized = 最小化后台不抢焦点 / small_corner = 右下角小窗 / normal = 正常大窗", pady=(0, 4))
 
         self.var_bypass_proxy = tk.BooleanVar()
         ttk.Checkbutton(
             g4,
-            text="强制国内直连（启动 Edge 与请求热词/移动端接口时绕过系统代理）",
+            text="强制国内直连（Edge 与热词/移动端接口绕过系统代理）",
             variable=self.var_bypass_proxy,
-        ).pack(anchor=tk.W, pady=(4, 4))
+        ).pack(anchor=tk.W, pady=(2, 4))
 
         row_upd = ttk.Frame(g4)
-        row_upd.pack(fill=tk.X, pady=(2, 6))
+        row_upd.pack(fill=tk.X, pady=(2, 2))
         ttk.Label(row_upd, text="更新镜像/代理 (可选，留空自动):").pack(side=tk.LEFT)
         self.var_update_mirror = tk.StringVar()
-        ttk.Entry(row_upd, textvariable=self.var_update_mirror, width=38).pack(
-            side=tk.LEFT, padx=6, fill=tk.X, expand=True
+        ttk.Entry(row_upd, textvariable=self.var_update_mirror, width=18).pack(
+            side=tk.LEFT, padx=(6, 0), fill=tk.X, expand=True
         )
-        ttk.Label(
-            row_upd,
-            text="如 https://gh-proxy.com/ 或 http://127.0.0.1:7890",
-            foreground="#666666",
-        ).pack(side=tk.LEFT)
+        _add_hint(g4, "示例：https://gh-proxy.com/ 或 http://127.0.0.1:7890（直连 GitHub 畅通可留空）", pady=(0, 6))
 
-        ttk.Label(g4, text="自定义优先搜索词（每行一个，留空则完全使用多源热词+本地词库）:").pack(anchor=tk.W)
-        self.custom_kw_text = tk.Text(g4, height=4, wrap=tk.WORD)
+        kw_lbl = ttk.Label(
+            g4,
+            text="自定义优先搜索词（每行一个，留空则完全使用多源热词+本地词库）:",
+            wraplength=620,
+            justify=tk.LEFT,
+        )
+        kw_lbl.pack(anchor=tk.W, fill=tk.X)
+        self._settings_wrap_labels.append(kw_lbl)
+        self.custom_kw_text = tk.Text(g4, height=4, width=20, wrap=tk.WORD)
         self.custom_kw_text.pack(fill=tk.X, pady=(4, 0))
 
     def _on_settings_mousewheel(self, event: tk.Event) -> str | None:
@@ -1129,7 +1278,7 @@ class BingRewardsApp:
         if s.status == "WAITING_USER" and s.intervention_message:
             self.intervention_msg_var.set(s.intervention_message)
             if not self.intervention_frame.winfo_ismapped():
-                self.intervention_frame.pack(fill=tk.X, pady=(0, 8), before=self.start_btn.master)
+                self.intervention_frame.pack(fill=tk.X, pady=(0, 8), before=self._action_bar)
         else:
             if self.intervention_frame.winfo_ismapped():
                 self.intervention_frame.pack_forget()
@@ -1170,8 +1319,12 @@ class BingRewardsApp:
             self.log_text.see(tk.END)
             self.log_text.config(state=tk.DISABLED)
 
-            # Live-append into Log Center when viewing active bing_rewards.log
-            if self.var_log_file.get() == LOG_FILE_PATH.name:
+            # Live-append into Log Center only when the Log Center tab is actually active
+            try:
+                log_center_active = self.notebook.select() == str(self.log_center_tab)
+            except tk.TclError:
+                log_center_active = False
+            if log_center_active and self.var_log_file.get() == LOG_FILE_PATH.name:
                 sel_level = self.var_log_level.get() or "ALL"
                 kw = self.var_log_keyword.get().strip()
                 kw_low = kw.lower()
@@ -1236,6 +1389,7 @@ class BingRewardsApp:
         self.root.state("normal")
         self.root.lift()
         self.root.focus_force()
+        self.root.after(0, self._sync_body_host_now)
         # Automatically refresh points when restored from system tray (including after autostart)
         self.root.after(200, self._auto_refresh_points)
 
@@ -1445,6 +1599,12 @@ class BingRewardsApp:
             return
         self._exiting = True
         self._cancel_auto_exit()
+        if self._resize_after_id is not None:
+            try:
+                self.root.after_cancel(self._resize_after_id)
+            except Exception:
+                pass
+            self._resize_after_id = None
         self.scheduler.stop()
         # Wait cleanly for worker to close dedicated Edge & prune caches (prevents orphan msedge.exe)
         self.orchestrator.shutdown(timeout=5.0)

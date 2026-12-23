@@ -162,6 +162,10 @@ _user32.CreateIconFromResourceEx.restype = HICON
 _user32.DestroyIcon.argtypes = [HICON]
 _user32.LoadIconW.argtypes = [HINSTANCE, wintypes.LPCWSTR]
 _user32.LoadIconW.restype = HICON
+_user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+_user32.GetAsyncKeyState.restype = ctypes.c_short
+_user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+_user32.GetSystemMetrics.restype = ctypes.c_int
 _kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
 _kernel32.GetModuleHandleW.restype = HINSTANCE
 _shell32.Shell_NotifyIconW.argtypes = [wintypes.DWORD, ctypes.POINTER(NOTIFYICONDATAW)]
@@ -178,6 +182,15 @@ def wake_existing_instance() -> bool:
         return False
     _user32.AllowSetForegroundWindow(ASFW_ANY)
     return bool(_user32.PostMessageW(hwnd, WM_SHOW_EXISTING_APP, 0, 0))
+
+
+def is_primary_mouse_button_down() -> bool:
+    """Return True if the user's primary mouse button is currently held down (e.g. border drag)."""
+    try:
+        vk = 0x02 if _user32.GetSystemMetrics(23) else 0x01  # SM_SWAPBUTTON -> VK_RBUTTON : VK_LBUTTON
+        return bool(_user32.GetAsyncKeyState(vk) & 0x8000)
+    except Exception:
+        return False
 
 
 def build_tray_icon_dib(size: int = 32) -> bytes:

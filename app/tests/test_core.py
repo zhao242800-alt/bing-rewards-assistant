@@ -300,6 +300,8 @@ def test_orchestrator_adaptive_cooldown_and_completion(tmp_path: Path, monkeypat
         enable_pc_search=True,
         enable_daily_set=False,
         enable_desktop_rewards=False,
+        enable_edge_browse_30min=False,
+        enable_instant_win=False,
         enable_mobile_checkin=False,
         enable_mobile_read=False,
         pc_target_points_override=6,
@@ -392,6 +394,8 @@ def test_orchestrator_mobile_checkin_and_reads(tmp_path: Path, monkeypatch) -> N
         enable_pc_search=False,
         enable_daily_set=False,
         enable_desktop_rewards=False,
+        enable_edge_browse_30min=False,
+        enable_instant_win=False,
         enable_mobile_checkin=True,
         enable_mobile_read=True,
         mobile_read_target_count=3,
@@ -608,6 +612,8 @@ def test_bing_search_url_guard_and_zero_point_checkin_verification(tmp_path: Pat
         enable_pc_search=False,
         enable_daily_set=False,
         enable_desktop_rewards=False,
+        enable_edge_browse_30min=False,
+        enable_instant_win=False,
         enable_mobile_checkin=True,
         enable_mobile_read=False,
     )
@@ -956,7 +962,10 @@ def test_open_new_tab_uses_background_create_target_when_minimized(monkeypatch) 
             pass
 
     monkeypatch.setattr(pc_mod, "CDPPageClient", FakeTabClient)
-    sess = EdgeBrowserSession(AppConfig(edge_window_mode="minimized"), logging.getLogger("test_bg"))
+    sess = EdgeBrowserSession(
+        AppConfig(edge_window_mode="minimized", enable_edge_browse_30min=False),
+        logging.getLogger("test_bg"),
+    )
     sess._debug_port = 55555
     sess._page = FakePage()
     monkeypatch.setattr(
@@ -1060,6 +1069,8 @@ def test_orchestrator_survives_mobile_read_timeouts(tmp_path: Path, monkeypatch)
         enable_daily_set=False,
         enable_more_activities=False,
         enable_desktop_rewards=False,
+        enable_edge_browse_30min=False,
+        enable_instant_win=False,
         enable_mobile_checkin=False,
         enable_mobile_read=True,
         pc_target_points_override=3,
@@ -1211,6 +1222,8 @@ def test_desktop_rewards_app_attribution_and_orchestrator_step(tmp_path: Path, m
         enable_daily_set=False,
         enable_more_activities=False,
         enable_desktop_rewards=True,
+        enable_edge_browse_30min=False,
+        enable_instant_win=False,
         enable_mobile_checkin=False,
         enable_mobile_read=False,
     )
@@ -1423,6 +1436,8 @@ def test_orchestrator_else_timeout_desktop_unhydrated_and_overnight_refresh(tmp_
         enable_daily_set=False,
         enable_more_activities=False,
         enable_desktop_rewards=False,
+        enable_edge_browse_30min=False,
+        enable_instant_win=False,
         enable_mobile_checkin=False,
         enable_mobile_read=True,
         mobile_read_target_count=2,
@@ -1468,6 +1483,8 @@ def test_orchestrator_else_timeout_desktop_unhydrated_and_overnight_refresh(tmp_
         enable_daily_set=False,
         enable_more_activities=False,
         enable_desktop_rewards=True,
+        enable_edge_browse_30min=False,
+        enable_instant_win=False,
         enable_mobile_checkin=False,
         enable_mobile_read=False,
     )
@@ -1627,6 +1644,8 @@ def test_vbs_launcher_layout_and_exit_after_run_config_and_callback(tmp_path: Pa
         enable_daily_set=False,
         enable_more_activities=False,
         enable_desktop_rewards=False,
+        enable_edge_browse_30min=False,
+        enable_instant_win=False,
         enable_mobile_checkin=False,
         enable_mobile_read=False,
         exit_after_run=True,
@@ -1819,6 +1838,443 @@ def test_configurable_log_max_total_mb_rotation_and_pruning(tmp_path: Path) -> N
         for h in list(logger.handlers):
             logger.removeHandler(h)
             h.close()
+
+
+def test_edge_30min_browsing_config_prefs_flags_and_topup(tmp_path: Path, monkeypatch) -> None:
+    import json
+    from src.orchestrator import RewardsOrchestrator
+    import src.orchestrator as orch_mod
+    from src.pc_search import (
+        EdgeBrowserSession,
+        build_edge_launch_args,
+        prune_edge_profile_cache,
+        read_edge_browsing_streak_status,
+    )
+
+    # 1. Config defaults & validation
+    cfg = AppConfig()
+    assert cfg.enable_edge_browse_30min is False
+    assert cfg.edge_browse_target_minutes == 30
+    assert cfg.enable_instant_win is True
+    cfg.edge_browse_target_minutes = 2
+    cfg.validate()
+    assert cfg.edge_browse_target_minutes == 5
+    cfg.edge_browse_target_minutes = 999
+    cfg.validate()
+    assert cfg.edge_browse_target_minutes == 120
+
+    # 2. Edge launch flags: allow_edge_metrics omits --disable-metrics* and --disable-extensions (keeps Edge Sidebar/Rewards working)
+    args_off = build_edge_launch_args(bypass_proxy=True, window_mode="minimized", allow_edge_metrics=False)
+    assert "--disable-metrics" in args_off and "--disable-metrics-reporting" in args_off
+    assert "--disable-extensions" in args_off
+    args_on = build_edge_launch_args(bypass_proxy=True, window_mode="small_corner", allow_edge_metrics=True)
+    assert "--disable-metrics" not in args_on and "--disable-metrics-reporting" not in args_on
+    assert "--disable-extensions" not in args_on
+    assert "--disable-component-update" in args_on
+
+    # 3. effective_window_mode upgrades minimized -> small_corner when 30-min streak is enabled
+    sess_30m = EdgeBrowserSession(
+        AppConfig(edge_window_mode="minimized", enable_edge_browse_30min=True),
+        logging.getLogger("test_30m"),
+    )
+    assert sess_30m.effective_window_mode() == "small_corner"
+    assert sess_30m.effective_window_mode(force_visible=True) == "normal"
+
+    # 4. keep_metrics=True preserves BrowserMetrics, Edge Signal Triggers & Edge Sidebar/Extensions while pruning Cache
+    prof = tmp_path / "edge_profile"
+    (prof / "BrowserMetrics").mkdir(parents=True)
+    (prof / "BrowserMetrics" / "m.pma").write_bytes(b"1" * 1024)
+    (prof / "Edge Signal Triggers").mkdir(parents=True)
+    (prof / "Edge Signal Triggers" / "s.dat").write_bytes(b"2" * 1024)
+    (prof / "Edge Sidebar").mkdir(parents=True)
+    (prof / "Edge Sidebar" / "sb.dat").write_bytes(b"4" * 1024)
+    (prof / "Default" / "Cache").mkdir(parents=True)
+    (prof / "Default" / "Cache" / "c.bin").write_bytes(b"3" * 2048)
+    freed = prune_edge_profile_cache(prof, keep_metrics=True)
+    assert freed >= 2048
+    assert (prof / "BrowserMetrics").is_dir()
+    assert (prof / "Edge Signal Triggers").is_dir()
+    assert (prof / "Edge Sidebar").is_dir()
+    assert not (prof / "Default" / "Cache").exists()
+
+    # 5. Preferences parser handles both uncompleted sentinel (9999-12-31) and completed today
+    pref_path = prof / "Default" / "Preferences"
+    pref_path.write_text(
+        json.dumps(
+            {
+                "edge_rewards_browsing_streak": {"enrolled": True},
+                "edge_rewards": {
+                    "promotions": [
+                        {
+                            "name": "edge_browsing_streak_flight",
+                            "attributes": {
+                                "offerid": "DailyCheckIn_Edge",
+                                "complete": "False",
+                                "daily_minutes_max": "75",
+                                "report_per_minutes": "5",
+                                "lastcompletedate": "9999-12-31T23:59:59.9999999+00:00",
+                                "progress": "0",
+                            },
+                        }
+                    ]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    st_before = read_edge_browsing_streak_status(prof, today_iso="2026-12-25")
+    assert st_before["enrolled"] is True
+    assert st_before["found"] is True
+    assert st_before["completed_today"] is False
+    assert st_before["report_per_minutes"] == 5
+
+    pref_done = json.loads(pref_path.read_text(encoding="utf-8"))
+    pref_done["edge_rewards"]["promotions"][0]["attributes"]["complete"] = "True"
+    pref_done["edge_rewards"]["promotions"][0]["attributes"]["lastcompletedate"] = "2026-12-25T11:30:00+08:00"
+    pref_path.write_text(json.dumps(pref_done), encoding="utf-8")
+    st_after = read_edge_browsing_streak_status(prof, today_iso="2026-12-25")
+    assert st_after["completed_today"] is True
+
+    # Local State -> edge_rewards_usage_reporter.daily_usage_minutes is parsed cleanly
+    (prof / "Local State").write_text(
+        json.dumps({"edge_rewards_usage_reporter": {"daily_usage_minutes": 15}}),
+        encoding="utf-8",
+    )
+    st_ls = read_edge_browsing_streak_status(prof, today_iso="2026-12-25")
+    assert st_ls["daily_usage_minutes"] == 15
+
+    # 6. Orchestrator top-up reaches target minutes and persists to StateStore
+    store = StateStore(tmp_path / "edge30.db")
+    tok = TokenStore(tmp_path / "tok.bin")
+    empty_prof = tmp_path / "empty_prof"
+    monkeypatch.setattr(orch_mod, "EDGE_PROFILE_DIR", empty_prof)
+
+    run_cfg = AppConfig(
+        enable_pc_search=False,
+        enable_daily_set=False,
+        enable_more_activities=False,
+        enable_desktop_rewards=False,
+        enable_edge_browse_30min=True,
+        edge_browse_target_minutes=10,
+        enable_instant_win=False,
+        enable_mobile_checkin=False,
+        enable_mobile_read=False,
+    )
+    keepalive_calls: list[int] = []
+
+    class FakeEdgeBrowseBrowser:
+        profile_dir = empty_prof
+
+        def __init__(self, *_a, **_kw) -> None:
+            pass
+
+        def start(self):
+            return None
+
+        def ensure_bing_logged_in(self) -> None:
+            return None
+
+        def browse_edge_keepalive_step(self, page_index: int = 0, **_kw) -> None:
+            keepalive_calls.append(page_index)
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(orch_mod, "EdgeBrowserSession", FakeEdgeBrowseBrowser)
+    orch = RewardsOrchestrator(
+        get_config=lambda: run_cfg,
+        state_store=store,
+        token_store=tok,
+        logger=logging.getLogger("test_edge30_orch"),
+        on_snapshot=lambda _s: None,
+        on_notify=lambda _t, _m: None,
+    )
+    monkeypatch.setattr(orch, "_interruptible_sleep", lambda *_a, **_kw: None)
+    orch._run_safe()
+
+    daily = store.get_daily_state()
+    assert keepalive_calls
+    assert daily.edge_browse_done is True
+    assert daily.edge_browse_seconds >= 600
+    assert daily.completed is True
+
+
+def test_instant_win_dapi_detection_free_only_guard_and_orchestrator(tmp_path: Path, monkeypatch) -> None:
+    import inspect
+    from src.mobile_rewards import parse_dapi_me_progress
+    from src.orchestrator import RewardsOrchestrator
+    import src.orchestrator as orch_mod
+    from src.pc_search import BING_CN_URL, EdgeBrowserSession, REWARDS_INSTANT_WIN_URL
+
+    # 1. DAPI parses today's InstantWin actual played activity (type=2200) and DailyCheckIn_Edge counter
+    sample_dapi = {
+        "response": {
+            "balance": 7605,
+            "country": "cn",
+            "counters": {
+                "DailyCheckIn_Edge20261225": "6;0;30;0;2026-12-25T11:30:00+08:00;2026-12-25T11:30:00+08:00;2026-12-25T11:30:00+08:00;1"
+            },
+            "activities": [
+                {
+                    "type": 2200,
+                    "t": "2026-12-25T12:20:21+08:00",
+                    "p": 0,
+                    "a": {"offerid": "HVA_1M_Sweeps_V4_InstantWin_ActualPlayed_Count"},
+                }
+            ],
+            "promotions": [],
+        }
+    }
+    prog_today = parse_dapi_me_progress(sample_dapi, today_yyyymmdd="20261225")
+    assert prog_today.instant_win_done is True
+    assert prog_today.edge_browsing_done is True
+
+    prog_next_day = parse_dapi_me_progress(sample_dapi, today_yyyymmdd="20261226")
+    assert prog_next_day.instant_win_done is False
+    assert prog_next_day.edge_browsing_done is False
+
+    # 2. complete_instant_win only clicks free buttons inside section#instantwin and guards against paid redemption
+    src_iw = inspect.getsource(EdgeBrowserSession.complete_instant_win)
+    assert "section#instantwin" in src_iw
+    assert "兑换" in src_iw and "redeem" in src_iw
+
+    navs: list[str] = []
+    clicks: list[tuple[float, float]] = []
+    eval_state = {"plays_left": 1}
+
+    class FakeInstantWinPage:
+        is_closed = False
+        target_id = "iw_tid"
+
+        def navigate(self, url: str, wait_ready_timeout: float = 25.0) -> None:
+            navs.append(url)
+
+        def evaluate(self, expr: str, timeout: float = 5.0):
+            if "animate-pulse" in expr and "hasInteractive" in expr:
+                return True
+            if "foundSection" in expr:
+                if eval_state["plays_left"] > 0:
+                    return {
+                        "foundSection": True,
+                        "playable": True,
+                        "cx": 300.0,
+                        "cy": 420.0,
+                        "buttonText": "立即抽奖",
+                        "summary": "你会成为即时赢家吗?",
+                    }
+                return {
+                    "foundSection": True,
+                    "playable": False,
+                    "summary": "今日免费抽奖已完成，明天再来",
+                }
+            if "hasBtn" in expr:
+                return {"pending": False, "text": "今日免费抽奖已完成，明天再来", "hasBtn": False}
+            return True
+
+        def mouse_click(self, x: float, y: float) -> None:
+            clicks.append((x, y))
+            eval_state["plays_left"] -= 1
+
+    sess = EdgeBrowserSession(
+        AppConfig(edge_window_mode="normal", enable_edge_browse_30min=False),
+        logging.getLogger("test_iw"),
+    )
+    sess._page = FakeInstantWinPage()
+    monkeypatch.setattr(sess, "_sleep_checked", lambda *_a, **_kw: None)
+    monkeypatch.setattr(sess, "check_page_health", lambda *_a, **_kw: None)
+
+    ok, plays, summary = sess.complete_instant_win()
+    assert ok is True
+    assert plays == 1
+    assert clicks == [(300.0, 420.0)]
+    assert navs[0] == REWARDS_INSTANT_WIN_URL
+    assert navs[-1] == BING_CN_URL
+    assert "明天" in summary
+
+    # 3. Orchestrator runs instant_win step and persists state
+    store = StateStore(tmp_path / "iw_orch.db")
+    tok = TokenStore(tmp_path / "tok.bin")
+    run_cfg = AppConfig(
+        enable_pc_search=False,
+        enable_daily_set=False,
+        enable_more_activities=False,
+        enable_desktop_rewards=False,
+        enable_edge_browse_30min=False,
+        enable_instant_win=True,
+        enable_mobile_checkin=False,
+        enable_mobile_read=False,
+    )
+
+    class FakeIWBrowser:
+        def __init__(self, *_a, **_kw) -> None:
+            pass
+
+        def start(self):
+            return None
+
+        def ensure_bing_logged_in(self) -> None:
+            return None
+
+        def complete_instant_win(self, **_kw):
+            return True, 1, "今日抽奖已完成"
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(orch_mod, "EdgeBrowserSession", FakeIWBrowser)
+    orch = RewardsOrchestrator(
+        get_config=lambda: run_cfg,
+        state_store=store,
+        token_store=tok,
+        logger=logging.getLogger("test_iw_orch"),
+        on_snapshot=lambda _s: None,
+        on_notify=lambda _t, _m: None,
+    )
+    orch._run_safe()
+
+    daily = store.get_daily_state()
+    assert daily.instant_win_done is True
+    assert "已免费抽奖 1 次" in daily.instant_win_result
+    assert daily.completed is True
+
+
+def test_instant_win_prize_detection_and_20s_repeating_alert(tmp_path: Path, monkeypatch) -> None:
+    from src.gui import BingRewardsApp, WIN_ALERT_INTERVAL_MS
+    from src.orchestrator import RewardsOrchestrator
+    import src.orchestrator as orch_mod
+    from src.pc_search import detect_instant_win_prize
+    from src.scheduler import DailyScheduler
+    import src.win_tray as wt
+
+    # 1. Boilerplate & non-win messages must NOT false-trigger win alert
+    assert detect_instant_win_prize("你会成为即时赢家吗? 想要赢取即时奖品，请每天搜索，查看您是否中奖。")[0] is False
+    assert detect_instant_win_prize("很遗憾，今天未中奖，明天再来试试手气吧！")[0] is False
+    assert detect_instant_win_prize("Sorry, you are not a winner today. Better luck tomorrow!")[0] is False
+
+    # 2. Genuine win messages or claim CTA trigger win alert cleanly
+    won1, detail1 = detect_instant_win_prize("你会成为即时赢家吗? 恭喜！你赢了 500 积分奖励，请立即领取奖品！")
+    assert won1 is True and "恭喜" in detail1
+    won2, detail2 = detect_instant_win_prize("Congratulations! You won a gift card!", has_claim_cta=True)
+    assert won2 is True and "Congratulations" in detail2
+
+    # 3. Tray NIN_BALLOONUSERCLICK routes to on_balloon_click
+    clicked_balloon: list[bool] = []
+    tray = wt.WindowsTrayIcon(
+        title="Test",
+        on_show=lambda: None,
+        on_start=lambda: None,
+        on_pause=lambda: None,
+        on_exit=lambda: None,
+        on_balloon_click=lambda: clicked_balloon.append(True),
+    )
+    assert tray._wndproc(12345, wt.WM_TRAYICON, 1, wt.NIN_BALLOONUSERCLICK) == 0
+    assert clicked_balloon == [True]
+
+    # 4. Orchestrator fires on_instant_win_prize callback and persists instant_win_won=True
+    store = StateStore(tmp_path / "win_alert.db")
+    tok = TokenStore(tmp_path / "tok.bin")
+    prize_events: list[str] = []
+    run_cfg = AppConfig(
+        enable_pc_search=False,
+        enable_daily_set=False,
+        enable_more_activities=False,
+        enable_desktop_rewards=False,
+        enable_edge_browse_30min=False,
+        enable_instant_win=True,
+        enable_mobile_checkin=False,
+        enable_mobile_read=False,
+    )
+
+    class FakeWinningBrowser:
+        last_instant_win_won = True
+        last_instant_win_prize_detail = "恭喜！你赢得了即时大奖"
+
+        def __init__(self, *_a, **_kw) -> None:
+            pass
+
+        def start(self):
+            return None
+
+        def ensure_bing_logged_in(self) -> None:
+            return None
+
+        def complete_instant_win(self, **_kw):
+            return True, 1, "恭喜！你赢得了即时大奖"
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(orch_mod, "EdgeBrowserSession", FakeWinningBrowser)
+    orch = RewardsOrchestrator(
+        get_config=lambda: run_cfg,
+        state_store=store,
+        token_store=tok,
+        logger=logging.getLogger("test_win_orch"),
+        on_snapshot=lambda _s: None,
+        on_notify=lambda _t, _m: None,
+    )
+    orch.set_on_instant_win_prize(lambda d: prize_events.append(d))
+    orch._run_safe()
+    assert prize_events == ["恭喜！你赢得了即时大奖"]
+    assert store.get_daily_state().instant_win_won is True
+
+    # 5. GUI repeats notifications every 20s and stops immediately when user clicks notification or enters app
+    assert WIN_ALERT_INTERVAL_MS == 20_000
+    gui_cfg = AppConfig(autostart_enabled=False, auto_check_update=False, exit_after_run=True)
+    app = BingRewardsApp(
+        config=gui_cfg,
+        orchestrator_factory=lambda gc, osn, on: RewardsOrchestrator(gc, store, tok, logging.getLogger("g_win"), osn, on),
+        scheduler_factory=lambda gc, b, tr, u: DailyScheduler(gc, store, b, tr, u, logging.getLogger("g_win")),
+        logger=logging.getLogger("g_win"),
+        start_minimized=True,
+    )
+    try:
+        sent_notifies: list[tuple[str, str, bool]] = []
+
+        class FakeTray:
+            def notify(self, message: str, title: str = "", *, urgent: bool = False) -> None:
+                sent_notifies.append((title, message, urgent))
+
+            def set_tooltip(self, _t: str) -> None:
+                pass
+
+            def is_registered(self) -> bool:
+                return True
+
+            def stop(self) -> None:
+                pass
+
+        if app._tray_icon is not None:
+            app._tray_icon.stop()
+        app._tray_icon = FakeTray()  # type: ignore[assignment]
+
+        app._start_win_alert("恭喜！你赢了大奖")
+        assert app._win_alert_active is True
+        assert app._win_alert_after_id is not None
+        assert len(sent_notifies) == 1
+        assert sent_notifies[0][2] is True  # urgent=True
+
+        # Auto-exit must be deferred while win alert is unacknowledged
+        app._handle_run_completed()
+        assert app._auto_exit_after_id is None
+
+        # Simulate 20s tick firing a second notification
+        app._fire_win_alert_tick()
+        assert len(sent_notifies) == 2
+
+        # Clicking notification stops repeating notifications immediately
+        app._on_tray_balloon_clicked()
+        assert app._win_alert_active is False
+        assert app._win_alert_after_id is None
+
+        # Re-arm and verify entering app window directly also stops repeating notifications
+        app._start_win_alert("再次测试中奖")
+        assert app._win_alert_active is True
+        app._on_user_entered_app()
+        assert app._win_alert_active is False
+        assert app._win_alert_after_id is None
+    finally:
+        app._exit_app()
 
 
 

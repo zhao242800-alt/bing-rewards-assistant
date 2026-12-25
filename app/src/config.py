@@ -19,6 +19,8 @@ class AppConfig:
     enable_daily_set: bool = True
     enable_more_activities: bool = True
     enable_desktop_rewards: bool = True
+    enable_edge_browse_30min: bool = False
+    enable_instant_win: bool = True
     enable_mobile_checkin: bool = True
     enable_mobile_read: bool = True
 
@@ -26,6 +28,7 @@ class AppConfig:
     pc_target_points_override: int = 0  # 0 = follow daily cap read from Rewards API (fallback 60)
     pc_fallback_max_points: int = 60
     pc_points_per_search: int = 3
+    edge_browse_target_minutes: int = 30
     mobile_read_target_count: int = 10
     random_slack_enabled: bool = False
     random_slack_probability: float = 0.25
@@ -94,6 +97,9 @@ class AppConfig:
         self.pc_target_points_override = max(0, self._safe_int(self.pc_target_points_override, 0))
         self.pc_fallback_max_points = max(3, self._safe_int(self.pc_fallback_max_points, 60))
         self.pc_points_per_search = max(1, self._safe_int(self.pc_points_per_search, 3))
+        self.enable_edge_browse_30min = bool(self.enable_edge_browse_30min)
+        self.enable_instant_win = bool(self.enable_instant_win)
+        self.edge_browse_target_minutes = max(5, min(120, self._safe_int(self.edge_browse_target_minutes, 30)))
         self.mobile_read_target_count = max(1, min(30, self._safe_int(self.mobile_read_target_count, 10)))
         self.random_slack_probability = max(0.0, min(1.0, self._safe_float(self.random_slack_probability, 0.25)))
         self.random_slack_max_searches = max(1, min(5, self._safe_int(self.random_slack_max_searches, 2)))

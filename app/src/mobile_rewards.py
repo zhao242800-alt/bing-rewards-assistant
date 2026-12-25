@@ -116,6 +116,8 @@ class MobileProgress:
     pc_points: int | None = None
     pc_max_points: int | None = None
     pc_points_per_search: int = 3
+    instant_win_done: bool = False
+    edge_browsing_done: bool = False
     daily_set_cards: list[DailySetCard] = field(default_factory=list)
     more_activity_cards: list[DailySetCard] = field(default_factory=list)
 
@@ -218,19 +220,42 @@ def parse_dapi_me_progress(
             except (TypeError, ValueError):
                 pass
 
-    # Fallback check in recent activities list for today's type=103 check-in with points > 0
+    # Fallback check in recent activities list for today's type=103 check-in, Instant Win (type=2200),
+    # and Edge daily browsing streak (type=29 / DailyCheckIn_Edge)
     activities = resp.get("activities")
-    if not progress.checkin_done and isinstance(activities, list):
-        today_iso = f"{today_tag[:4]}-{today_tag[4:6]}-{today_tag[6:8]}"
-        for act in reversed(activities[-40:]):
+    today_iso = f"{today_tag[:4]}-{today_tag[4:6]}-{today_tag[6:8]}"
+    if isinstance(activities, list):
+        for act in reversed(activities[-60:]):
             if not isinstance(act, dict):
                 continue
-            if act.get("type") == 103 and int(act.get("p", 0) or 0) > 0:
-                ts = str(act.get("t", ""))
-                if _is_activity_on_local_day(ts, today_iso):
-                    progress.checkin_done = True
-                    progress.checkin_points_today = int(act.get("p", 0) or 0)
-                    break
+            act_type = act.get("type")
+            ts = str(act.get("t", ""))
+            if not _is_activity_on_local_day(ts, today_iso):
+                continue
+            attrs_act = act.get("a") if isinstance(act.get("a"), dict) else {}
+            act_offer = str(attrs_act.get("offerid", "") or "").lower()
+            if not progress.checkin_done and act_type == 103 and int(act.get("p", 0) or 0) > 0:
+                progress.checkin_done = True
+                progress.checkin_points_today = int(act.get("p", 0) or 0)
+            if (
+                not progress.instant_win_done
+                and act_type == 2200
+                and "instantwin" in act_offer
+                and "played" in act_offer
+            ):
+                progress.instant_win_done = True
+
+    # Also check date-stamped DailyCheckIn_Edge counter if present in counters
+    if isinstance(counters, dict):
+        edge_ci_key = f"DailyCheckIn_Edge{today_tag}"
+        edge_ci_val = counters.get(edge_ci_key)
+        if isinstance(edge_ci_val, str) and edge_ci_val:
+            parts = edge_ci_val.split(";")
+            try:
+                if int(parts[0]) >= 6 or (len(parts) >= 3 and int(parts[2]) > 0):
+                    progress.edge_browsing_done = True
+            except (TypeError, ValueError):
+                pass
 
     # 2. Parse promotions (Read-to-Earn, PC Search, country, legacy check-in fallback)
     promotions = resp.get("promotions", [])

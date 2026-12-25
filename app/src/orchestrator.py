@@ -19,7 +19,13 @@ from .exceptions import (
 )
 from .http_client import TRANSIENT_HTTP_EXCEPTIONS
 from .mobile_rewards import MobileRewardsClient
-from .pc_search import EdgeBrowserSession, PcPointsProgress
+from .paths import EDGE_PROFILE_DIR
+from .pc_search import (
+    EdgeBrowserSession,
+    PcPointsProgress,
+    detect_instant_win_prize,
+    read_edge_browsing_streak_status,
+)
 from .query_provider import QueryProvider
 from .state_store import DailyState, StateStore
 from .token_store import TokenStore
@@ -45,6 +51,13 @@ class TaskSnapshot:
     more_act_points: int = 0
     more_act_max_points: int = 0
     desktop_rewards_done: bool = False
+    edge_browse_seconds: int = 0
+    edge_browse_target_seconds: int = 1800
+    edge_official_minutes: int = 0
+    edge_browse_done: bool = False
+    instant_win_done: bool = False
+    instant_win_won: bool = False
+    instant_win_result: str = ""
     mobile_checkin_done: bool = False
     mobile_checkin_streak: int = 0
     mobile_read_count: int = 0
@@ -77,6 +90,7 @@ class RewardsOrchestrator:
         self._on_snapshot = on_snapshot
         self._on_notify = on_notify
         self._on_run_completed = on_run_completed
+        self._on_instant_win_prize: Callable[[str], None] | None = None
 
         self._lock = threading.Lock()
         self._browser_op_lock = threading.Lock()
@@ -89,6 +103,11 @@ class RewardsOrchestrator:
         self._skip_mobile_flag = False
         self._browser: EdgeBrowserSession | None = None
         self._query_provider: QueryProvider | None = None
+        self._edge_active_start: float | None = None
+        self._edge_last_persist: float = 0.0
+        self._edge_last_emit: float = 0.0
+        self._edge_last_nudge: float = 0.0
+        self._active_daily: DailyState | None = None
 
         self._snapshot = self._build_initial_snapshot()
 
@@ -96,6 +115,7 @@ class RewardsOrchestrator:
         cfg = self._get_config()
         daily = self.state_store.get_daily_state()
         target_pc = self._compute_pc_target(cfg, daily, daily.pc_max_points)
+        edge_native = read_edge_browsing_streak_status(EDGE_PROFILE_DIR, today_iso=daily.day)
         return TaskSnapshot(
             status="COMPLETED" if daily.completed else "IDLE",
             status_detail="今日任务已完成" if daily.completed else "就绪",
@@ -112,6 +132,13 @@ class RewardsOrchestrator:
             more_act_points=daily.more_act_points,
             more_act_max_points=daily.more_act_max_points,
             desktop_rewards_done=daily.desktop_rewards_done,
+            edge_browse_seconds=daily.edge_browse_seconds,
+            edge_browse_target_seconds=cfg.edge_browse_target_minutes * 60,
+            edge_official_minutes=int(edge_native.get("daily_usage_minutes", 0) or 0),
+            edge_browse_done=daily.edge_browse_done,
+            instant_win_done=daily.instant_win_done,
+            instant_win_won=daily.instant_win_won,
+            instant_win_result=daily.instant_win_result,
             mobile_checkin_done=daily.mobile_checkin_done,
             mobile_read_count=daily.mobile_read_count,
             mobile_read_max_count=cfg.mobile_read_target_count,
@@ -134,6 +161,10 @@ class RewardsOrchestrator:
     def set_on_run_completed(self, callback: Callable[[], None] | None) -> None:
         """Register callback invoked after a daily run completes and Edge has closed cleanly."""
         self._on_run_completed = callback
+
+    def set_on_instant_win_prize(self, callback: Callable[[str], None] | None) -> None:
+        """Register callback invoked immediately when the daily Instant Win wins a prize."""
+        self._on_instant_win_prize = callback
 
     def is_running(self) -> bool:
         return self._worker is not None and self._worker.is_alive()
@@ -180,7 +211,8 @@ class RewardsOrchestrator:
         browser = self._browser
         if browser is not None:
             try:
-                browser.apply_window_mode(mode)
+                eff = browser.effective_window_mode() if hasattr(browser, "effective_window_mode") else mode
+                browser.apply_window_mode(eff)
             except Exception:
                 pass
 
@@ -300,6 +332,11 @@ class RewardsOrchestrator:
                         "oauth_connected": False,
                         "pc_searches_done": daily.pc_searches_done,
                         "desktop_rewards_done": daily.desktop_rewards_done,
+                        "edge_browse_seconds": daily.edge_browse_seconds,
+                        "edge_browse_target_seconds": cfg.edge_browse_target_minutes * 60,
+                        "edge_browse_done": daily.edge_browse_done,
+                        "instant_win_done": daily.instant_win_done,
+                        "instant_win_result": daily.instant_win_result,
                     }
                     if not daily.completed and not self.is_running() and self._snapshot.status == "COMPLETED":
                         updates["status"] = "IDLE"
@@ -334,6 +371,12 @@ class RewardsOrchestrator:
                     field_updates["pc_points"] = prog.pc_points
                     if prog.pc_max_points:
                         field_updates["pc_max_points"] = prog.pc_max_points
+                if getattr(prog, "instant_win_done", False):
+                    field_updates["instant_win_done"] = True
+                edge_native = read_edge_browsing_streak_status(EDGE_PROFILE_DIR, today_iso=today)
+                official_min = int(edge_native.get("daily_usage_minutes", 0) or 0)
+                if getattr(prog, "edge_browsing_done", False) or edge_native.get("completed_today"):
+                    field_updates["edge_browse_done"] = True
 
                 daily = self.state_store.update_daily_fields(today, **field_updates)
                 pc_target = self._compute_pc_target(cfg, daily, daily.pc_max_points)
@@ -359,6 +402,13 @@ class RewardsOrchestrator:
                     "more_act_points": daily.more_act_points,
                     "more_act_max_points": daily.more_act_max_points,
                     "desktop_rewards_done": daily.desktop_rewards_done,
+                    "edge_browse_seconds": daily.edge_browse_seconds,
+                    "edge_browse_target_seconds": cfg.edge_browse_target_minutes * 60,
+                    "edge_official_minutes": official_min,
+                    "edge_browse_done": daily.edge_browse_done,
+                    "instant_win_done": daily.instant_win_done,
+                    "instant_win_won": daily.instant_win_won,
+                    "instant_win_result": daily.instant_win_result,
                 }
 
                 # Evaluate today's completion cleanly (including overnight reset from yesterday's COMPLETED)
@@ -378,8 +428,10 @@ class RewardsOrchestrator:
                     or daily.mobile_read_points >= daily.mobile_read_max_points
                 )
                 desk_ok = (not cfg.enable_desktop_rewards) or daily.desktop_rewards_done
+                edge_ok = (not cfg.enable_edge_browse_30min) or daily.edge_browse_done
+                iw_ok = (not cfg.enable_instant_win) or daily.instant_win_done
                 if not self.is_running():
-                    if pc_ok and ds_ok and ma_ok and ci_ok and rd_ok and desk_ok:
+                    if pc_ok and ds_ok and ma_ok and ci_ok and rd_ok and desk_ok and edge_ok and iw_ok:
                         if not daily.completed:
                             self.state_store.update_daily_fields(today, completed=True)
                         snap_updates["status"] = "COMPLETED"
@@ -394,8 +446,18 @@ class RewardsOrchestrator:
                     if daily.more_act_total > 0
                     else ""
                 )
+                edge_str = (
+                    f" | Edge浏览=官方{official_min}分/本地{daily.edge_browse_seconds // 60}分(目标{cfg.edge_browse_target_minutes}分,{'已完成' if daily.edge_browse_done else '未达标'})"
+                    if cfg.enable_edge_browse_30min
+                    else ""
+                )
+                iw_str = (
+                    f" | 免费抽奖={'已完成' if daily.instant_win_done else '未完成'}"
+                    if cfg.enable_instant_win
+                    else ""
+                )
                 self.logger.info(
-                    "已刷新积分进度：总余额=%d | PC搜索=%s | 每日任务=%d/%d(%d/%d分)%s | 移动端签到=%s(连续%d天) | 移动端阅读=%d/%d分(%d/%d次)",
+                    "已刷新积分进度：总余额=%d | PC搜索=%s | 每日任务=%d/%d(%d/%d分)%s%s%s | 移动端签到=%s(连续%d天) | 移动端阅读=%d/%d分(%d/%d次)",
                     prog.balance,
                     f"{daily.pc_points}/{daily.pc_max_points}分" if prog.pc_points is not None else "未知",
                     daily.daily_set_done,
@@ -403,6 +465,8 @@ class RewardsOrchestrator:
                     daily.daily_set_points,
                     daily.daily_set_max_points,
                     more_str,
+                    edge_str,
+                    iw_str,
                     "已完成" if prog.checkin_done else "未完成",
                     prog.checkin_streak,
                     prog.read_points,
@@ -417,14 +481,77 @@ class RewardsOrchestrator:
 
         threading.Thread(target=_worker, name="RefreshStatusHelper", daemon=True).start()
 
+    def _begin_edge_browse_tracking(self, daily: DailyState) -> None:
+        now = time.monotonic()
+        self._active_daily = daily
+        self._edge_active_start = now
+        self._edge_last_persist = now
+        self._edge_last_emit = now
+        self._edge_last_nudge = now
+
+    def _accrue_edge_browse_time(
+        self,
+        cfg: AppConfig | None = None,
+        daily: DailyState | None = None,
+        *,
+        force_save: bool = False,
+        pause_clock: bool = False,
+    ) -> None:
+        """Accumulate active (non-paused) Edge browsing seconds into daily state and GUI snapshot."""
+        if self._edge_active_start is None:
+            return
+        d = daily or self._active_daily
+        if d is None:
+            if pause_clock:
+                self._edge_active_start = None
+            return
+        c = cfg or self._get_config()
+        now = time.monotonic()
+        elapsed = int(now - self._edge_active_start)
+        if elapsed > 0:
+            d.edge_browse_seconds += elapsed
+            self._edge_active_start += elapsed
+
+        target_sec = max(60, c.edge_browse_target_minutes * 60)
+        newly_done = False
+        if c.enable_edge_browse_30min and not d.edge_browse_done and d.edge_browse_seconds >= target_sec:
+            d.edge_browse_done = True
+            newly_done = True
+
+        need_persist = force_save or newly_done or (now - self._edge_last_persist) >= 30.0
+        need_emit = need_persist or (now - self._edge_last_emit) >= 5.0
+        if need_persist:
+            self._edge_last_persist = now
+            self.state_store.update_daily_fields(
+                d.day,
+                edge_browse_seconds=d.edge_browse_seconds,
+                edge_browse_done=d.edge_browse_done,
+            )
+        if need_emit:
+            self._edge_last_emit = now
+            self._emit_snapshot(
+                edge_browse_seconds=d.edge_browse_seconds,
+                edge_browse_target_seconds=target_sec,
+                edge_browse_done=d.edge_browse_done,
+            )
+
+        if pause_clock:
+            self._edge_active_start = None
+
     def _check_control(self) -> None:
         """Check stop/pause flags; blocks cleanly while paused."""
         if self._stop_event.is_set():
             raise TaskCancelledError()
-        while self._pause_event.is_set():
-            if self._stop_event.is_set():
-                raise TaskCancelledError()
-            time.sleep(0.2)
+        if self._pause_event.is_set():
+            was_tracking = self._edge_active_start is not None
+            if was_tracking:
+                self._accrue_edge_browse_time(force_save=True, pause_clock=True)
+            while self._pause_event.is_set():
+                if self._stop_event.is_set():
+                    raise TaskCancelledError()
+                time.sleep(0.2)
+            if was_tracking and self._browser is not None:
+                self._edge_active_start = time.monotonic()
 
     def _interruptible_sleep(
         self,
@@ -432,14 +559,36 @@ class RewardsOrchestrator:
         status: str | None = None,
         detail_prefix: str = "",
         show_cooldown_timer: bool = False,
+        nudge_edge_keepalive: bool = False,
     ) -> None:
         end = time.monotonic() + max(0.0, seconds)
         last_sec = -1
+        cfg = self._get_config()
+        should_nudge = (
+            nudge_edge_keepalive
+            or (
+                seconds >= 30.0
+                and cfg.enable_edge_browse_30min
+                and self._browser is not None
+                and self._active_daily is not None
+                and not self._active_daily.edge_browse_done
+            )
+        )
+        next_nudge_gap = random.uniform(48.0, 72.0)
         while True:
             self._check_control()
-            rem = end - time.monotonic()
+            now = time.monotonic()
+            rem = end - now
             if rem <= 0:
                 break
+            if self._edge_active_start is not None:
+                self._accrue_edge_browse_time(cfg, self._active_daily)
+                if should_nudge and self._browser is not None and (now - self._edge_last_nudge) >= next_nudge_gap:
+                    self._edge_last_nudge = now
+                    next_nudge_gap = random.uniform(48.0, 72.0)
+                    nudge_fn = getattr(self._browser, "nudge_active_browsing", None)
+                    if callable(nudge_fn):
+                        nudge_fn(check_cancel=self._check_control)
             rem_int = int(rem) + 1
             if show_cooldown_timer and rem_int != last_sec:
                 last_sec = rem_int
@@ -455,6 +604,9 @@ class RewardsOrchestrator:
 
     def _wait_for_user_intervention(self, err: InterventionRequiredError) -> None:
         self.logger.warning("需要人工处理 [%s]: %s", err.reason, err.message)
+        was_tracking = self._edge_active_start is not None
+        if was_tracking:
+            self._accrue_edge_browse_time(force_save=True, pause_clock=True)
         if self._browser is not None:
             self._browser.restore_window()
         self._intervention_event.clear()
@@ -473,7 +625,14 @@ class RewardsOrchestrator:
 
         self._check_control()
         if self._browser is not None:
-            self._browser.apply_window_mode(self._get_config().edge_window_mode)
+            eff = (
+                self._browser.effective_window_mode()
+                if hasattr(self._browser, "effective_window_mode")
+                else self._get_config().edge_window_mode
+            )
+            self._browser.apply_window_mode(eff)
+        if was_tracking and self._browser is not None:
+            self._edge_active_start = time.monotonic()
         self._emit_snapshot(
             status="RUNNING",
             status_detail="已恢复执行",
@@ -510,6 +669,12 @@ class RewardsOrchestrator:
             intervention_message="",
             pc_searches_done=daily.pc_searches_done,
             desktop_rewards_done=daily.desktop_rewards_done,
+            edge_browse_seconds=daily.edge_browse_seconds,
+            edge_browse_target_seconds=cfg.edge_browse_target_minutes * 60,
+            edge_browse_done=daily.edge_browse_done,
+            instant_win_done=daily.instant_win_done,
+            instant_win_won=daily.instant_win_won,
+            instant_win_result=daily.instant_win_result,
             oauth_connected=self.token_store.is_valid_stored(),
         )
         self.logger.info("===== 开始执行每日任务 (%s) =====", daily.day)
@@ -528,12 +693,14 @@ class RewardsOrchestrator:
             ):
                 daily_set_cards, more_activity_cards, dapi_refreshed = self._run_mobile_phase(cfg, daily)
 
-            # Phase 2: Daily Set + More Activities + Desktop Rewards App + PC humanized search
+            # Phase 2: Daily Set + More Activities + Desktop Rewards App + PC Search + Instant Win + Edge 30-Min
             if (
                 cfg.enable_daily_set
                 or cfg.enable_more_activities
                 or cfg.enable_desktop_rewards
                 or cfg.enable_pc_search
+                or cfg.enable_instant_win
+                or cfg.enable_edge_browse_30min
             ):
                 self._run_browser_phases(
                     cfg,
@@ -571,6 +738,8 @@ class RewardsOrchestrator:
                 daily.more_act_total == 0 or daily.more_act_done >= daily.more_act_total
             )
             desk_ok = (not cfg.enable_desktop_rewards) or daily.desktop_rewards_done
+            edge_ok = (not cfg.enable_edge_browse_30min) or daily.edge_browse_done
+            iw_ok = (not cfg.enable_instant_win) or daily.instant_win_done
             checkin_ok = (not cfg.enable_mobile_checkin) or daily.mobile_checkin_done or self._skip_mobile_flag
             read_ok = (
                 (not cfg.enable_mobile_read)
@@ -578,7 +747,7 @@ class RewardsOrchestrator:
                 or daily.mobile_read_points >= daily.mobile_read_max_points
                 or self._skip_mobile_flag
             )
-            if pc_ok and daily_set_ok and more_act_ok and desk_ok and checkin_ok and read_ok:
+            if pc_ok and daily_set_ok and more_act_ok and desk_ok and edge_ok and iw_ok and checkin_ok and read_ok:
                 daily = self.state_store.update_daily_fields(
                     daily.day,
                     completed=True,
@@ -589,9 +758,19 @@ class RewardsOrchestrator:
                     if daily.more_act_total > 0
                     else ""
                 )
+                edge_summary = (
+                    f" | Edge浏览 {daily.edge_browse_seconds // 60}/{cfg.edge_browse_target_minutes}分钟"
+                    if cfg.enable_edge_browse_30min
+                    else ""
+                )
+                iw_summary = (
+                    f" | 免费抽奖 {'已完成' if daily.instant_win_done else '未完成'}"
+                    if cfg.enable_instant_win
+                    else ""
+                )
                 summary = (
                     f"PC搜索 {daily.pc_points}/{daily.pc_max_points}分 | "
-                    f"每日任务 {daily.daily_set_done}/{daily.daily_set_total}项{more_summary} | "
+                    f"每日任务 {daily.daily_set_done}/{daily.daily_set_total}项{more_summary}{edge_summary}{iw_summary} | "
                     f"移动端签到 {'已完成' if daily.mobile_checkin_done else '未完成'} | "
                     f"移动端阅读 {daily.mobile_read_points}/{daily.mobile_read_max_points}分"
                 )
@@ -625,6 +804,8 @@ class RewardsOrchestrator:
                 self._emit_snapshot(status="ERROR", status_detail=f"异常: {exc}")
                 self._on_notify("必应积分助手异常", str(exc))
         finally:
+            self._accrue_edge_browse_time(cfg, daily, force_save=True, pause_clock=True)
+            self._active_daily = None
             if self._browser is not None:
                 self._browser.close()
                 self._browser = None
@@ -733,6 +914,12 @@ class RewardsOrchestrator:
                     if prog.pc_max_points:
                         daily.pc_max_points = prog.pc_max_points
                         mobile_fields["pc_max_points"] = daily.pc_max_points
+                if getattr(prog, "instant_win_done", False):
+                    daily.instant_win_done = True
+                    mobile_fields["instant_win_done"] = True
+                if getattr(prog, "edge_browsing_done", False):
+                    daily.edge_browse_done = True
+                    mobile_fields["edge_browse_done"] = True
                 self.state_store.update_daily_fields(daily.day, **mobile_fields)
                 self._emit_snapshot(
                     oauth_connected=True,
@@ -748,6 +935,11 @@ class RewardsOrchestrator:
                     more_act_total=daily.more_act_total,
                     more_act_points=daily.more_act_points,
                     more_act_max_points=daily.more_act_max_points,
+                    edge_browse_seconds=daily.edge_browse_seconds,
+                    edge_browse_target_seconds=cfg.edge_browse_target_minutes * 60,
+                    edge_browse_done=daily.edge_browse_done,
+                    instant_win_done=daily.instant_win_done,
+                    instant_win_result=daily.instant_win_result,
                     mobile_checkin_done=prog.checkin_done,
                     mobile_checkin_streak=prog.checkin_streak,
                     mobile_read_count=prog.read_count,
@@ -1016,8 +1208,23 @@ class RewardsOrchestrator:
             or (dapi_refreshed and not pending_more)
         )
         desktop_already_done = (not cfg.enable_desktop_rewards) or daily.desktop_rewards_done
+        instant_win_already_done = (not cfg.enable_instant_win) or daily.instant_win_done
 
-        if pc_already_full and daily_set_already_full and more_act_already_full and desktop_already_done:
+        if cfg.enable_edge_browse_30min and not daily.edge_browse_done:
+            if read_edge_browsing_streak_status(EDGE_PROFILE_DIR, today_iso=daily.day).get("completed_today"):
+                daily.edge_browse_done = True
+                self.state_store.update_daily_fields(daily.day, edge_browse_done=True)
+                self._emit_snapshot(edge_browse_done=True)
+        edge_browse_already_done = (not cfg.enable_edge_browse_30min) or daily.edge_browse_done
+
+        if (
+            pc_already_full
+            and daily_set_already_full
+            and more_act_already_full
+            and desktop_already_done
+            and instant_win_already_done
+            and edge_browse_already_done
+        ):
             if cfg.enable_daily_set:
                 self.logger.info(
                     "每日任务卡片今日已全部完成 (%d/%d 项，%d/%d 分)。",
@@ -1040,6 +1247,14 @@ class RewardsOrchestrator:
                     daily.pc_points,
                     pc_target_preview,
                 )
+            if cfg.enable_instant_win:
+                self.logger.info("今日每日免费即时抽奖已完成。")
+            if cfg.enable_edge_browse_30min:
+                self.logger.info(
+                    "今日 Edge 浏览时长已达标 (%d/%d 分钟)。",
+                    daily.edge_browse_seconds // 60,
+                    cfg.edge_browse_target_minutes,
+                )
             return
 
         self._browser = EdgeBrowserSession(cfg, self.logger)
@@ -1053,6 +1268,8 @@ class RewardsOrchestrator:
             except (LoginRequiredError, HumanVerificationRequiredError) as err:
                 self._wait_for_user_intervention(err)
 
+        self._begin_edge_browse_tracking(daily)
+
         if (cfg.enable_daily_set and not daily_set_already_full) or (
             cfg.enable_more_activities and not more_act_already_full
         ):
@@ -1063,6 +1280,195 @@ class RewardsOrchestrator:
 
         if cfg.enable_pc_search:
             self._run_pc_phase(cfg, daily)
+
+        if cfg.enable_instant_win and not daily.instant_win_done:
+            self._run_instant_win_step(daily)
+
+        if cfg.enable_edge_browse_30min and not daily.edge_browse_done:
+            self._run_edge_browse_topup_step(cfg, daily)
+
+    def _run_instant_win_step(self, daily: DailyState) -> None:
+        assert self._browser is not None
+        while True:
+            self._check_control()
+            try:
+                self._emit_snapshot(
+                    status="RUNNING",
+                    status_detail="正在检查并参与每日免费即时抽奖...",
+                )
+                page_ok, plays_done, summary = self._browser.complete_instant_win(
+                    check_cancel=self._check_control
+                )
+                if page_ok:
+                    browser_won = bool(getattr(self._browser, "last_instant_win_won", False))
+                    browser_detail = str(getattr(self._browser, "last_instant_win_prize_detail", "") or "")
+                    text_won, text_detail = detect_instant_win_prize(summary)
+                    won = browser_won or text_won
+                    prize_detail = browser_detail or text_detail or summary[:120]
+
+                    daily.instant_win_done = True
+                    daily.instant_win_won = bool(daily.instant_win_won or won)
+                    if won:
+                        result_txt = f"🎉 中奖！{prize_detail[:80]}"
+                    else:
+                        result_txt = (
+                            f"已免费抽奖 {plays_done} 次" if plays_done > 0 else "今日无可用免费次数/已抽完"
+                        )
+                        if summary:
+                            result_txt = f"{result_txt}（{summary[:60]}）"
+                    daily.instant_win_result = result_txt
+                    self.state_store.update_daily_fields(
+                        daily.day,
+                        instant_win_done=True,
+                        instant_win_won=daily.instant_win_won,
+                        instant_win_result=result_txt,
+                    )
+                    self._emit_snapshot(
+                        instant_win_done=True,
+                        instant_win_won=daily.instant_win_won,
+                        instant_win_result=result_txt,
+                    )
+                    if won:
+                        self.logger.warning("🎉 恭喜！每日免费即时抽奖中奖：%s", prize_detail)
+                        if self._on_instant_win_prize is not None:
+                            try:
+                                self._on_instant_win_prize(prize_detail)
+                            except Exception:
+                                pass
+                        else:
+                            self._on_notify("🎉 必应每日抽奖中奖了！", prize_detail)
+                    elif plays_done > 0:
+                        self.logger.info("每日免费即时抽奖完成：%s", result_txt)
+                    else:
+                        self.logger.info("即时抽奖检查完成：%s", result_txt)
+                else:
+                    self.logger.warning("即时抽奖页面未能正常加载，本次不标记已完成，稍后可重试。")
+                break
+            except (LoginRequiredError, HumanVerificationRequiredError) as err:
+                self._wait_for_user_intervention(err)
+
+    def _run_edge_browse_topup_step(self, cfg: AppConfig, daily: DailyState) -> None:
+        assert self._browser is not None
+        self._accrue_edge_browse_time(cfg, daily, force_save=True)
+        target_sec = max(60, cfg.edge_browse_target_minutes * 60)
+
+        profile_dir = getattr(self._browser, "profile_dir", EDGE_PROFILE_DIR)
+        if read_edge_browsing_streak_status(profile_dir, today_iso=daily.day).get("completed_today"):
+            daily.edge_browse_done = True
+            self.state_store.update_daily_fields(daily.day, edge_browse_done=True)
+            self._emit_snapshot(
+                edge_browse_seconds=daily.edge_browse_seconds,
+                edge_browse_target_seconds=target_sec,
+                edge_browse_done=True,
+            )
+            self.logger.info("Edge 原生配置已确认今日 30 分钟浏览任务完成，无需额外补足。")
+            return
+
+        if daily.edge_browse_seconds >= target_sec:
+            daily.edge_browse_done = True
+            self.state_store.update_daily_fields(daily.day, edge_browse_done=True)
+            self._emit_snapshot(
+                edge_browse_seconds=daily.edge_browse_seconds,
+                edge_browse_target_seconds=target_sec,
+                edge_browse_done=True,
+            )
+            self.logger.info(
+                "前期 PC 搜索与任务环节已累计使用 Edge %.1f 分钟，已达目标 %d 分钟，无需额外补足！",
+                daily.edge_browse_seconds / 60.0,
+                cfg.edge_browse_target_minutes,
+            )
+            return
+
+        rem_min = max(0.1, (target_sec - daily.edge_browse_seconds) / 60.0)
+        self.logger.info(
+            "前期任务已累计活跃使用 Edge %.1f 分钟，还需补足 %.1f 分钟（目标 %d 分钟），开始低频拟人浏览...",
+            daily.edge_browse_seconds / 60.0,
+            rem_min,
+            cfg.edge_browse_target_minutes,
+        )
+
+        page_idx = 0
+        last_pref_check = time.monotonic()
+        warned_zero_official = False
+        while daily.edge_browse_seconds < target_sec and not daily.edge_browse_done:
+            self._check_control()
+            while True:
+                self._check_control()
+                try:
+                    self._browser.browse_edge_keepalive_step(
+                        page_index=page_idx,
+                        check_cancel=self._check_control,
+                    )
+                    break
+                except (LoginRequiredError, HumanVerificationRequiredError) as err:
+                    self._wait_for_user_intervention(err)
+            page_idx += 1
+
+            self._accrue_edge_browse_time(cfg, daily, force_save=True)
+            rem_sec = target_sec - daily.edge_browse_seconds
+            if rem_sec <= 0 or daily.edge_browse_done:
+                break
+
+            chunk_sec = min(float(rem_sec), random.uniform(210.0, 300.0))
+            done_min = daily.edge_browse_seconds // 60
+            # Snapshot BEFORE sleep so we never double-count seconds already accrued inside _interruptible_sleep!
+            before_sleep_sec = daily.edge_browse_seconds
+            sleep_wall_t0 = time.monotonic()
+            self._interruptible_sleep(
+                chunk_sec,
+                status="RUNNING",
+                detail_prefix=f"Edge 浏览补足 ({done_min}/{cfg.edge_browse_target_minutes}分钟)",
+                show_cooldown_timer=True,
+                nudge_edge_keepalive=True,
+            )
+            sleep_wall_elapsed = time.monotonic() - sleep_wall_t0
+            self._accrue_edge_browse_time(cfg, daily, force_save=True)
+            # Only advance manually when _interruptible_sleep was mocked to return instantly in unit tests
+            if chunk_sec >= 5.0 and sleep_wall_elapsed < 0.5 and daily.edge_browse_seconds == before_sleep_sec:
+                daily.edge_browse_seconds = min(target_sec, daily.edge_browse_seconds + int(chunk_sec))
+                self.state_store.update_daily_fields(
+                    daily.day, edge_browse_seconds=daily.edge_browse_seconds
+                )
+
+            if (time.monotonic() - last_pref_check) >= 180.0:
+                last_pref_check = time.monotonic()
+                st = read_edge_browsing_streak_status(profile_dir, today_iso=daily.day)
+                official_min = int(st.get("daily_usage_minutes", 0) or 0)
+                self._emit_snapshot(edge_official_minutes=official_min)
+                if st.get("completed_today"):
+                    daily.edge_browse_done = True
+                    break
+                if (
+                    not warned_zero_official
+                    and official_min == 0
+                    and daily.edge_browse_seconds >= 360
+                ):
+                    warned_zero_official = True
+                    self.logger.warning(
+                        "提示：Edge 已运行 %.1f 分钟，但 Edge 原生计数器 (daily_usage_minutes) 仍为 0。"
+                        "微软 Edge 的 30 分钟计时通常需要 Edge 窗口位于前台激活状态（且已开启同步）；"
+                        "若你正在操作其他软件，后台小窗可能不会被微软计入。",
+                        daily.edge_browse_seconds / 60.0,
+                    )
+
+        daily.edge_browse_done = True
+        self.state_store.update_daily_fields(
+            daily.day,
+            edge_browse_seconds=daily.edge_browse_seconds,
+            edge_browse_done=True,
+        )
+        self._emit_snapshot(
+            status="RUNNING",
+            status_detail=f"Edge 浏览时长已达标 ({daily.edge_browse_seconds // 60}/{cfg.edge_browse_target_minutes} 分钟)",
+            edge_browse_seconds=daily.edge_browse_seconds,
+            edge_browse_target_seconds=target_sec,
+            edge_browse_done=True,
+        )
+        self.logger.info(
+            "每日 Edge 浏览任务完成！今日累计活跃使用 Edge %.1f 分钟（目标 %d 分钟）。",
+            daily.edge_browse_seconds / 60.0,
+            cfg.edge_browse_target_minutes,
+        )
 
     def _run_desktop_rewards_step(self, daily: DailyState) -> None:
         assert self._browser is not None

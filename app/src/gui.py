@@ -20,6 +20,7 @@ from .config import AppConfig, save_config
 from .logging_setup import apply_log_size_limit, export_log_lines, list_log_files, read_and_filter_log
 from .orchestrator import RewardsOrchestrator, TaskSnapshot
 from .paths import LOG_DIR, LOG_FILE_PATH
+from .pc_search import REWARDS_INSTANT_WIN_URL
 from .scheduler import DailyScheduler
 from .updater import (
     UpdateInfo,
@@ -33,6 +34,7 @@ from .win_tray import WindowsTrayIcon, apply_tk_window_icon, destroy_hicon, is_p
 
 MAX_LOG_LINES_IN_UI = 400
 MAX_LOG_LINES_IN_CENTER = 1000
+WIN_ALERT_INTERVAL_MS = 20_000
 
 
 class BingRewardsApp:
@@ -69,6 +71,10 @@ class BingRewardsApp:
         self._tray_notified_hide = False
         self._exiting = False
         self._auto_exit_after_id: str | None = None
+        self._win_alert_active = False
+        self._win_alert_after_id: str | None = None
+        self._win_alert_detail = ""
+        self._win_alert_count = 0
         self._last_auto_refresh_ts: float = 0.0
         self._update_busy = False
         self._latest_update_info: UpdateInfo | None = None
@@ -116,6 +122,7 @@ class BingRewardsApp:
             self._on_notify_from_thread,
         )
         self.orchestrator.set_on_run_completed(self._on_run_completed_from_thread)
+        self.orchestrator.set_on_instant_win_prize(self._on_instant_win_prize_from_thread)
         self.scheduler = scheduler_factory(
             self.get_config,
             self.orchestrator.is_running,
@@ -199,6 +206,9 @@ class BingRewardsApp:
         self._body_host.place(x=0, y=0, width=self._pending_root_size[0], height=self._pending_root_size[1])
         self._applied_root_size = self._pending_root_size
         self.root.bind("<Configure>", self._on_root_configure, add="+")
+        self.root.bind("<FocusIn>", self._on_user_entered_app, add="+")
+        self.root.bind("<Button-1>", self._on_user_entered_app, add="+")
+        self.root.bind("<Key>", self._on_user_entered_app, add="+")
 
         self.notebook = ttk.Notebook(self._body_host)
         self.notebook.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
@@ -335,35 +345,63 @@ class BingRewardsApp:
         detail_lbl.pack(anchor=tk.W, fill=tk.X, pady=(4, 0))
         self._dash_full_wrap_labels.append(detail_lbl)
 
-        # Progress cards (2x2 grid: PC Search | Daily Set Cards | Mobile Check-in | Mobile Read)
+        # Progress cards (3x2 grid: PC Search | Daily Set | Edge 30-Min | Desktop & Instant Win | Mobile Check-in | Mobile Read)
         cards_frame = ttk.Frame(self.dashboard_tab)
         cards_frame.pack(fill=tk.X, pady=(0, 8))
         cards_frame.columnconfigure(0, weight=1, uniform="dash_cards")
         cards_frame.columnconfigure(1, weight=1, uniform="dash_cards")
 
-        # Card 1: PC Search
-        pc_card = ttk.LabelFrame(cards_frame, text="PC 搜索进度", padding=8)
+        # Row 0, Col 0: PC Search
+        pc_card = ttk.LabelFrame(cards_frame, text="PC 搜索进度", padding=6)
         pc_card.grid(row=0, column=0, sticky="nsew", padx=(0, 4), pady=(0, 6))
         self.pc_prog_text = tk.StringVar(value="0 / 60 分 (已搜 0 次)")
         pc_lbl = ttk.Label(pc_card, textvariable=self.pc_prog_text, wraplength=340, justify=tk.LEFT)
         pc_lbl.pack(anchor=tk.W, fill=tk.X)
         self._dash_card_wrap_labels.append(pc_lbl)
         self.pc_progressbar = ttk.Progressbar(pc_card, maximum=60, value=0)
-        self.pc_progressbar.pack(fill=tk.X, pady=(6, 0))
+        self.pc_progressbar.pack(fill=tk.X, pady=(5, 0))
 
-        # Card 2: Daily Set & More Activities Cards
-        daily_set_card = ttk.LabelFrame(cards_frame, text="每日任务与更多活动", padding=8)
+        # Row 0, Col 1: Daily Set & More Activities
+        daily_set_card = ttk.LabelFrame(cards_frame, text="每日任务与更多活动", padding=6)
         daily_set_card.grid(row=0, column=1, sticky="nsew", padx=(4, 0), pady=(0, 6))
         self.daily_set_text = tk.StringVar(value="每日集 0/3 (0/30分) · 更多活动 0/0")
         daily_lbl = ttk.Label(daily_set_card, textvariable=self.daily_set_text, wraplength=340, justify=tk.LEFT)
         daily_lbl.pack(anchor=tk.W, fill=tk.X)
         self._dash_card_wrap_labels.append(daily_lbl)
         self.daily_set_progressbar = ttk.Progressbar(daily_set_card, maximum=30, value=0)
-        self.daily_set_progressbar.pack(fill=tk.X, pady=(6, 0))
+        self.daily_set_progressbar.pack(fill=tk.X, pady=(5, 0))
 
-        # Card 3: Mobile Check-in
-        checkin_card = ttk.LabelFrame(cards_frame, text="移动端每日签到", padding=8)
-        checkin_card.grid(row=1, column=0, sticky="nsew", padx=(0, 4))
+        # Row 1, Col 0: Edge 30-Min Browsing Streak (dedicated card with progress bar)
+        edge_card = ttk.LabelFrame(cards_frame, text="Edge 使用时长任务", padding=6)
+        edge_card.grid(row=1, column=0, sticky="nsew", padx=(0, 4), pady=(0, 6))
+        self.edge_browse_text = tk.StringVar(value="已累计：0 分 0 秒 / 30 分钟")
+        self.edge_browse_label = ttk.Label(
+            edge_card, textvariable=self.edge_browse_text, foreground="#333333", wraplength=340, justify=tk.LEFT
+        )
+        self.edge_browse_label.pack(anchor=tk.W, fill=tk.X)
+        self._dash_card_wrap_labels.append(self.edge_browse_label)
+        self.edge_browse_progressbar = ttk.Progressbar(edge_card, maximum=1800, value=0)
+        self.edge_browse_progressbar.pack(fill=tk.X, pady=(5, 0))
+
+        # Row 1, Col 1: Desktop Rewards & Daily Free Instant Win
+        extra_card = ttk.LabelFrame(cards_frame, text="桌面奖励与免费抽奖", padding=6)
+        extra_card.grid(row=1, column=1, sticky="nsew", padx=(4, 0), pady=(0, 6))
+        self.extra_tasks_text = tk.StringVar(value="桌面任务：待查")
+        self.extra_tasks_label = ttk.Label(
+            extra_card, textvariable=self.extra_tasks_text, foreground="#555555", wraplength=340, justify=tk.LEFT
+        )
+        self.extra_tasks_label.pack(anchor=tk.W, fill=tk.X)
+        self._dash_card_wrap_labels.append(self.extra_tasks_label)
+        self.instant_win_text = tk.StringVar(value="免费抽奖：待查")
+        self.instant_win_label = ttk.Label(
+            extra_card, textvariable=self.instant_win_text, foreground="#555555", wraplength=340, justify=tk.LEFT
+        )
+        self.instant_win_label.pack(anchor=tk.W, fill=tk.X, pady=(5, 0))
+        self._dash_card_wrap_labels.append(self.instant_win_label)
+
+        # Row 2, Col 0: Mobile Check-in
+        checkin_card = ttk.LabelFrame(cards_frame, text="移动端每日签到", padding=6)
+        checkin_card.grid(row=2, column=0, sticky="nsew", padx=(0, 4))
         self.checkin_text = tk.StringVar(value="状态：未完成")
         self.checkin_label = ttk.Label(checkin_card, textvariable=self.checkin_text, wraplength=340, justify=tk.LEFT)
         self.checkin_label.pack(anchor=tk.W, fill=tk.X)
@@ -372,18 +410,44 @@ class BingRewardsApp:
         oauth_lbl = ttk.Label(
             checkin_card, textvariable=self.oauth_state_text, foreground="#666666", wraplength=340, justify=tk.LEFT
         )
-        oauth_lbl.pack(anchor=tk.W, fill=tk.X, pady=(6, 0))
+        oauth_lbl.pack(anchor=tk.W, fill=tk.X, pady=(5, 0))
         self._dash_card_wrap_labels.append(oauth_lbl)
 
-        # Card 4: Mobile 10 Reads
-        read_card = ttk.LabelFrame(cards_frame, text="移动端阅读 (10次)", padding=8)
-        read_card.grid(row=1, column=1, sticky="nsew", padx=(4, 0))
+        # Row 2, Col 1: Mobile 10 Reads
+        read_card = ttk.LabelFrame(cards_frame, text="移动端阅读 (10次)", padding=6)
+        read_card.grid(row=2, column=1, sticky="nsew", padx=(4, 0))
         self.read_prog_text = tk.StringVar(value="0 / 10 次 (0 / 30 分)")
         read_lbl = ttk.Label(read_card, textvariable=self.read_prog_text, wraplength=340, justify=tk.LEFT)
         read_lbl.pack(anchor=tk.W, fill=tk.X)
         self._dash_card_wrap_labels.append(read_lbl)
         self.read_progressbar = ttk.Progressbar(read_card, maximum=30, value=0)
-        self.read_progressbar.pack(fill=tk.X, pady=(6, 0))
+        self.read_progressbar.pack(fill=tk.X, pady=(5, 0))
+
+        # Winning prize alert banner (hidden unless Instant Win won a prize)
+        self.win_alert_frame = ttk.LabelFrame(self.dashboard_tab, text="🎉 每日抽奖中奖提醒", padding=8)
+        self.win_alert_msg_var = tk.StringVar(value="")
+        win_lbl = ttk.Label(
+            self.win_alert_frame,
+            textvariable=self.win_alert_msg_var,
+            foreground="#B25000",
+            font=("Microsoft YaHei UI", 9, "bold"),
+            wraplength=700,
+            justify=tk.LEFT,
+        )
+        win_lbl.pack(anchor=tk.W, fill=tk.X)
+        self._dash_full_wrap_labels.append(win_lbl)
+        win_btns = ttk.Frame(self.win_alert_frame)
+        win_btns.pack(fill=tk.X, pady=(6, 0))
+        ttk.Button(
+            win_btns,
+            text="打开领奖页面",
+            command=self._open_instant_win_claim_page,
+        ).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(
+            win_btns,
+            text="已知晓，关闭提醒",
+            command=self._dismiss_win_alert_banner,
+        ).pack(side=tk.LEFT)
 
         # Intervention warning banner (hidden unless needed)
         self.intervention_frame = ttk.LabelFrame(self.dashboard_tab, text="⚠ 需要人工处理", padding=8)
@@ -458,7 +522,7 @@ class BingRewardsApp:
             state=tk.DISABLED,
             font=("Microsoft YaHei UI", 9),
             width=20,
-            height=12,
+            height=8,
         )
         self.log_text.pack(fill=tk.BOTH, expand=True)
         self.log_text.tag_configure("WARNING", foreground="#B26A00")
@@ -553,7 +617,7 @@ class BingRewardsApp:
         table_frame.rowconfigure(0, weight=1)
         table_frame.columnconfigure(0, weight=1)
 
-        cols = ("day", "status", "pc", "searches", "daily_set", "desktop", "checkin", "read", "updated")
+        cols = ("day", "status", "pc", "searches", "daily_set", "desktop", "edge_30m", "instant_win", "checkin", "read", "updated")
         self.daily_tree = ttk.Treeview(table_frame, columns=cols, show="headings", height=16)
         headings = [
             ("day", "日期", 84),
@@ -562,6 +626,8 @@ class BingRewardsApp:
             ("searches", "次数", 52),
             ("daily_set", "每日任务/活动", 118),
             ("desktop", "桌面任务", 66),
+            ("edge_30m", "Edge浏览", 72),
+            ("instant_win", "免费抽奖", 68),
             ("checkin", "移动签到", 68),
             ("read", "移动阅读", 98),
             ("updated", "最后更新", 116),
@@ -684,6 +750,8 @@ class BingRewardsApp:
                 if rec.more_act_total > 0
                 else ""
             )
+            edge_min = rec.edge_browse_seconds // 60
+            edge_cell = f"{edge_min}分 ✓" if rec.edge_browse_done else (f"{edge_min}分" if edge_min > 0 else "未执行")
             values = (
                 rec.day,
                 "已完成 ✓" if rec.completed else "进行中/未满",
@@ -691,6 +759,8 @@ class BingRewardsApp:
                 f"{rec.pc_searches_done} 次",
                 f"{rec.daily_set_done}/{rec.daily_set_total}({rec.daily_set_points}分){more_cell}",
                 "已完成 ✓" if rec.desktop_rewards_done else "未执行",
+                edge_cell,
+                "🎉 中奖!" if rec.instant_win_won else ("已完成 ✓" if rec.instant_win_done else "未执行"),
                 "已完成 ✓" if rec.mobile_checkin_done else "未完成",
                 f"{rec.mobile_read_count}次 ({rec.mobile_read_points}/{rec.mobile_read_max_points}分)",
                 upd_str,
@@ -715,7 +785,7 @@ class BingRewardsApp:
             with open(dest, "w", encoding="utf-8-sig", newline="") as fh:
                 writer = csv.writer(fh)
                 writer.writerow(
-                    ["日期", "状态", "PC积分", "PC上限", "搜索次数", "每日任务完成数", "每日任务积分", "更多活动完成数", "更多活动积分", "桌面端任务", "移动端签到", "阅读次数", "阅读积分", "最后更新时间"]
+                    ["日期", "状态", "PC积分", "PC上限", "搜索次数", "每日任务完成数", "每日任务积分", "更多活动完成数", "更多活动积分", "桌面端任务", "Edge浏览(分钟)", "Edge浏览达标", "每日免费抽奖", "抽奖结果", "移动端签到", "阅读次数", "阅读积分", "最后更新时间"]
                 )
                 for rec in records:
                     upd_str = (
@@ -735,6 +805,10 @@ class BingRewardsApp:
                             f"{rec.more_act_done}/{rec.more_act_total}",
                             rec.more_act_points,
                             "已完成" if rec.desktop_rewards_done else "未执行",
+                            rec.edge_browse_seconds // 60,
+                            "已完成" if rec.edge_browse_done else "未达标",
+                            "已完成" if rec.instant_win_done else "未执行",
+                            rec.instant_win_result,
                             "已完成" if rec.mobile_checkin_done else "未完成",
                             rec.mobile_read_count,
                             f"{rec.mobile_read_points}/{rec.mobile_read_max_points}",
@@ -808,6 +882,8 @@ class BingRewardsApp:
         self.var_enable_daily_set = tk.BooleanVar()
         self.var_enable_more_act = tk.BooleanVar()
         self.var_enable_desktop_rewards = tk.BooleanVar()
+        self.var_enable_edge_30min = tk.BooleanVar()
+        self.var_enable_instant_win = tk.BooleanVar()
         self.var_enable_checkin = tk.BooleanVar()
         self.var_enable_read = tk.BooleanVar()
         row_t = ttk.Frame(g1)
@@ -818,6 +894,8 @@ class BingRewardsApp:
         ttk.Checkbutton(row_t, text="启用桌面端奖励任务", variable=self.var_enable_desktop_rewards).grid(row=1, column=0, sticky=tk.W, padx=(0, 14), pady=2)
         ttk.Checkbutton(row_t, text="启用移动端签到", variable=self.var_enable_checkin).grid(row=1, column=1, sticky=tk.W, padx=(0, 14), pady=2)
         ttk.Checkbutton(row_t, text="启用移动端阅读", variable=self.var_enable_read).grid(row=1, column=2, sticky=tk.W, pady=2)
+        ttk.Checkbutton(row_t, text="启用 Edge 浏览 30 分钟", variable=self.var_enable_edge_30min).grid(row=2, column=0, sticky=tk.W, padx=(0, 14), pady=2)
+        ttk.Checkbutton(row_t, text="启用每日免费即时抽奖", variable=self.var_enable_instant_win).grid(row=2, column=1, columnspan=2, sticky=tk.W, pady=2)
 
         grid1 = ttk.Frame(g1)
         grid1.pack(fill=tk.X)
@@ -830,6 +908,17 @@ class BingRewardsApp:
         self.var_read_target = tk.StringVar()
         ttk.Entry(grid1, textvariable=self.var_read_target, width=8).grid(row=1, column=1, sticky=tk.W, padx=(6, 8))
         ttk.Label(grid1, text="默认 10 次 (共 30 分)", foreground="#666666").grid(row=1, column=2, sticky=tk.W, pady=3)
+
+        ttk.Label(grid1, text="Edge 浏览目标 (分钟):").grid(row=2, column=0, sticky=tk.W, pady=3)
+        self.var_edge_browse_min = tk.StringVar()
+        ttk.Entry(grid1, textvariable=self.var_edge_browse_min, width=8).grid(row=2, column=1, sticky=tk.W, padx=(6, 8))
+        ttk.Label(grid1, text="默认 30 分钟 (5–120)", foreground="#666666").grid(row=2, column=2, sticky=tk.W, pady=3)
+
+        _add_hint(
+            g1,
+            "说明：开启「Edge 浏览 30 分钟」会自动复用搜索时段累计时长并在不足时补足，且运行时会自动使用右下角小窗/非最小化并开启 Edge 统计；「免费即时抽奖」仅点免费机会，绝不消耗账户积分。",
+            pady=(2, 4),
+        )
 
         self.var_random_slack = tk.BooleanVar()
         ttk.Checkbutton(
@@ -1052,10 +1141,13 @@ class BingRewardsApp:
         self.var_enable_daily_set.set(c.enable_daily_set)
         self.var_enable_more_act.set(c.enable_more_activities)
         self.var_enable_desktop_rewards.set(c.enable_desktop_rewards)
+        self.var_enable_edge_30min.set(c.enable_edge_browse_30min)
+        self.var_enable_instant_win.set(c.enable_instant_win)
         self.var_enable_checkin.set(c.enable_mobile_checkin)
         self.var_enable_read.set(c.enable_mobile_read)
         self.var_pc_override.set(str(c.pc_target_points_override))
         self.var_read_target.set(str(c.mobile_read_target_count))
+        self.var_edge_browse_min.set(str(c.edge_browse_target_minutes))
         self.var_random_slack.set(c.random_slack_enabled)
 
         self.var_cooldown_mode.set(c.cooldown_mode)
@@ -1096,10 +1188,13 @@ class BingRewardsApp:
             new_cfg.enable_daily_set = self.var_enable_daily_set.get()
             new_cfg.enable_more_activities = self.var_enable_more_act.get()
             new_cfg.enable_desktop_rewards = self.var_enable_desktop_rewards.get()
+            new_cfg.enable_edge_browse_30min = self.var_enable_edge_30min.get()
+            new_cfg.enable_instant_win = self.var_enable_instant_win.get()
             new_cfg.enable_mobile_checkin = self.var_enable_checkin.get()
             new_cfg.enable_mobile_read = self.var_enable_read.get()
             new_cfg.pc_target_points_override = int(self.var_pc_override.get().strip() or "0")
             new_cfg.mobile_read_target_count = int(self.var_read_target.get().strip() or "10")
+            new_cfg.edge_browse_target_minutes = int(self.var_edge_browse_min.get().strip() or "30")
             new_cfg.random_slack_enabled = self.var_random_slack.get()
 
             new_cfg.cooldown_mode = self.var_cooldown_mode.get().strip() or "adaptive"
@@ -1139,6 +1234,7 @@ class BingRewardsApp:
                 return
 
             prev_mode = self.config.edge_window_mode
+            prev_edge_30m = self.config.enable_edge_browse_30min
             save_config(new_cfg)
             self.config = new_cfg
             set_autostart(new_cfg.autostart_enabled)
@@ -1152,7 +1248,7 @@ class BingRewardsApp:
                     new_cfg.log_max_total_mb,
                     freed_log_bytes / (1024 * 1024),
                 )
-            if new_cfg.edge_window_mode != prev_mode:
+            if new_cfg.edge_window_mode != prev_mode or new_cfg.enable_edge_browse_30min != prev_edge_30m:
                 self.orchestrator.apply_live_window_mode(new_cfg.edge_window_mode)
             self._load_config_into_widgets()
             self.scheduler.recompute_plan()
@@ -1233,23 +1329,61 @@ class BingRewardsApp:
         )
         self.pc_progressbar.config(maximum=pc_target, value=min(s.pc_points, pc_target))
 
+        edge_target_sec = max(60, s.edge_browse_target_seconds or (self.config.edge_browse_target_minutes * 60))
+        edge_target_min = max(1, edge_target_sec // 60)
+        edge_done_min, edge_done_rem = divmod(max(0, s.edge_browse_seconds), 60)
+        official_suffix = f" · 官方计 {s.edge_official_minutes} 分" if s.edge_official_minutes > 0 else " · 官方计 0 分"
+        if not self.config.enable_edge_browse_30min:
+            self.edge_browse_text.set("状态：已关闭（可在参数设置开启）")
+            self.edge_browse_label.config(foreground="#888888")
+            self.edge_browse_progressbar.config(maximum=edge_target_sec, value=0)
+        elif s.edge_browse_done:
+            shown_min = max(edge_done_min, edge_target_min)
+            self.edge_browse_text.set(f"已完成 ✓ ({shown_min}/{edge_target_min} 分钟{official_suffix})")
+            self.edge_browse_label.config(foreground="#107C10")
+            self.edge_browse_progressbar.config(maximum=edge_target_sec, value=edge_target_sec)
+        else:
+            self.edge_browse_text.set(
+                f"已运行：{edge_done_min}分{edge_done_rem:02d}秒 / {edge_target_min}分{official_suffix}"
+            )
+            self.edge_browse_label.config(foreground="#333333")
+            self.edge_browse_progressbar.config(maximum=edge_target_sec, value=min(s.edge_browse_seconds, edge_target_sec))
+
         combined_pts = s.daily_set_points + s.more_act_points
         combined_max = max(1, s.daily_set_max_points + s.more_act_max_points)
-        desk_suffix = (
-            (" · 桌面✓" if s.desktop_rewards_done else " · 桌面待查")
-            if self.config.enable_desktop_rewards
-            else ""
-        )
         if s.more_act_total > 0:
             self.daily_set_text.set(
                 f"每日集 {s.daily_set_done}/{s.daily_set_total}({s.daily_set_points}分) · "
-                f"活动 {s.more_act_done}/{s.more_act_total}({s.more_act_points}分){desk_suffix}"
+                f"活动 {s.more_act_done}/{s.more_act_total}({s.more_act_points}分)"
             )
         else:
             self.daily_set_text.set(
-                f"每日集 {s.daily_set_done}/{s.daily_set_total}({s.daily_set_points}/{s.daily_set_max_points}分){desk_suffix}"
+                f"每日集 {s.daily_set_done}/{s.daily_set_total}({s.daily_set_points}/{s.daily_set_max_points}分)"
             )
         self.daily_set_progressbar.config(maximum=combined_max, value=min(combined_pts, combined_max))
+
+        if not self.config.enable_desktop_rewards:
+            self.extra_tasks_text.set("桌面任务：已关闭")
+            self.extra_tasks_label.config(foreground="#888888")
+        elif s.desktop_rewards_done:
+            self.extra_tasks_text.set("桌面任务：已完成 ✓")
+            self.extra_tasks_label.config(foreground="#107C10")
+        else:
+            self.extra_tasks_text.set("桌面任务：待执行")
+            self.extra_tasks_label.config(foreground="#555555")
+
+        if not self.config.enable_instant_win:
+            self.instant_win_text.set("免费抽奖：已关闭")
+            self.instant_win_label.config(foreground="#888888")
+        elif s.instant_win_won:
+            self.instant_win_text.set("免费抽奖：🎉 已中奖！请及时领奖")
+            self.instant_win_label.config(foreground="#C75000")
+        elif s.instant_win_done:
+            self.instant_win_text.set("免费抽奖：已完成 ✓")
+            self.instant_win_label.config(foreground="#107C10")
+        else:
+            self.instant_win_text.set("免费抽奖：待执行")
+            self.instant_win_label.config(foreground="#555555")
 
         if s.mobile_checkin_done:
             streak_txt = f" (连续 {s.mobile_checkin_streak} 天)" if s.mobile_checkin_streak > 0 else ""
@@ -1379,10 +1513,93 @@ class BingRewardsApp:
             on_pause=lambda: self._post_ui(self._on_pause_clicked),
             on_exit=lambda: self._post_ui(self._exit_app),
             logger=self.logger,
+            on_balloon_click=lambda: self._post_ui(self._on_tray_balloon_clicked),
         )
         self._tray_icon.start()
 
+    def _on_instant_win_prize_from_thread(self, prize_detail: str) -> None:
+        self._post_ui(self._start_win_alert, prize_detail)
+
+    def _start_win_alert(self, prize_detail: str) -> None:
+        """Start repeating 20-second Windows notifications until user clicks notification or enters app."""
+        if self._exiting:
+            return
+        self._cancel_auto_exit()
+        self._win_alert_active = True
+        self._win_alert_detail = (prize_detail or "检测到每日免费即时抽奖中奖，请及时前往领奖！").strip()
+        self._win_alert_count = 0
+        self.win_alert_msg_var.set(f"恭喜！每日免费即时抽奖中奖：{self._win_alert_detail}")
+        if not self.win_alert_frame.winfo_ismapped():
+            self.win_alert_frame.pack(fill=tk.X, pady=(0, 8), before=self._action_bar)
+        if self._win_alert_after_id is not None:
+            try:
+                self.root.after_cancel(self._win_alert_after_id)
+            except Exception:
+                pass
+            self._win_alert_after_id = None
+        self._fire_win_alert_tick()
+
+    def _fire_win_alert_tick(self) -> None:
+        self._win_alert_after_id = None
+        if self._exiting or not self._win_alert_active:
+            return
+        self._win_alert_count += 1
+        msg = f"{self._win_alert_detail[:170]}\n点击通知或进入脚本窗口即可停止提醒（第 {self._win_alert_count} 次）。"
+        if self._tray_icon is not None:
+            try:
+                self._tray_icon.notify(msg[:240], "🎉 恭喜！必应每日抽奖中奖了！", urgent=True)
+            except Exception:
+                pass
+        try:
+            self._win_alert_after_id = self.root.after(WIN_ALERT_INTERVAL_MS, self._fire_win_alert_tick)
+        except tk.TclError:
+            pass
+
+    def _acknowledge_win_alert(self, reason: str = "") -> None:
+        """Stop the 20-second repeating winning notification once user enters app or clicks notification."""
+        if not self._win_alert_active:
+            return
+        self._win_alert_active = False
+        if self._win_alert_after_id is not None:
+            try:
+                self.root.after_cancel(self._win_alert_after_id)
+            except Exception:
+                pass
+            self._win_alert_after_id = None
+        self.logger.info(
+            "已停止每 20 秒中奖提醒（%s，共发送 %d 次通知）。",
+            reason or "用户已查看",
+            self._win_alert_count,
+        )
+
+    def _on_tray_balloon_clicked(self) -> None:
+        was_win_alert = self._win_alert_active
+        self._acknowledge_win_alert("点击中奖通知进入")
+        self._show_window()
+        if was_win_alert:
+            try:
+                self.notebook.select(self.dashboard_tab)
+            except tk.TclError:
+                pass
+
+    def _on_user_entered_app(self, _event=None) -> None:
+        if self._win_alert_active:
+            self._acknowledge_win_alert("直接进入脚本窗口")
+
+    def _open_instant_win_claim_page(self) -> None:
+        self._acknowledge_win_alert("点击打开领奖页面")
+        try:
+            webbrowser.open(REWARDS_INSTANT_WIN_URL)
+        except Exception:
+            pass
+
+    def _dismiss_win_alert_banner(self) -> None:
+        self._acknowledge_win_alert("手动关闭中奖提醒")
+        if self.win_alert_frame.winfo_ismapped():
+            self.win_alert_frame.pack_forget()
+
     def _show_window(self) -> None:
+        self._acknowledge_win_alert("打开主窗口")
         self.root.deiconify()
         if self._window_hicon is None:
             self._window_hicon = apply_tk_window_icon(self.root)
@@ -1578,6 +1795,9 @@ class BingRewardsApp:
     def _handle_run_completed(self) -> None:
         if self._exiting or not self.config.exit_after_run:
             return
+        if self._win_alert_active:
+            self.logger.info("检测到每日抽奖中奖提醒尚未确认，已暂缓「运行完退出软件」，等待你查看后再退出。")
+            return
         self._cancel_auto_exit()
         self.logger.info("已开启「运行完退出软件」，将在 3 秒后自动退出程序...")
         try:
@@ -1599,6 +1819,13 @@ class BingRewardsApp:
             return
         self._exiting = True
         self._cancel_auto_exit()
+        self._win_alert_active = False
+        if self._win_alert_after_id is not None:
+            try:
+                self.root.after_cancel(self._win_alert_after_id)
+            except Exception:
+                pass
+            self._win_alert_after_id = None
         if self._resize_after_id is not None:
             try:
                 self.root.after_cancel(self._resize_after_id)

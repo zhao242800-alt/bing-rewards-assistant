@@ -16,6 +16,7 @@ import threading
 import time
 import urllib.parse
 from dataclasses import dataclass
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Callable
 
@@ -40,6 +41,12 @@ REWARDS_USERINFO_URL = "https://rewards.bing.com/api/getuserinfo?type=1"
 REWARDS_DASHBOARD_URL = "https://rewards.bing.com/"
 REWARDS_EARN_URL = "https://rewards.bing.com/earn"
 REWARDS_FLYOUT_URL = "https://cn.bing.com/rewards/panelflyout?channel=bingflyout&partnerId=BingRewards"
+REWARDS_INSTANT_WIN_URL = "https://aka.ms/win-HVA?form=ML2YG7&OCID=ML2YG7&PUBL=RewardsDO&CREA=ML2YG7"
+EDGE_BROWSE_URLS = (
+    "https://cn.bing.com/",
+    "https://ntp.msn.com/edge/ntp",
+    "https://rewards.bing.com/",
+)
 DESKTOP_APP_UA_SUFFIX = "MSRewards/Desktop/1.25.0"
 DESKTOP_APP_SOURCE_HEADER = "msrewards-desktop"
 
@@ -348,9 +355,195 @@ def _get_work_area() -> tuple[int, int, int, int]:
     return 0, 0, 1280, 720
 
 
+_INSTANT_WIN_BOILERPLATE = (
+    "你会成为即时赢家吗?",
+    "你会成为即时赢家吗？",
+    "查看您是否中奖",
+    "查看你是否中奖",
+    "查看你是否是即时获奖者",
+    "查看您是否是即时获奖者",
+    "想要赢取即时奖品",
+    "即时中奖官方规则",
+    "今天参与即时抽奖，搜索即可赢取丰厚奖品，看看你是否中奖。",
+    "will you be an instant winner?",
+    "see if you won",
+    "check if you won",
+    "instant win official rules",
+)
+_INSTANT_WIN_LOSE_KEYWORDS = (
+    "未中奖",
+    "没有中奖",
+    "未能中奖",
+    "并未中奖",
+    "尚未中奖",
+    "很遗憾",
+    "遗憾",
+    "不好意思",
+    "下次好运",
+    "明天再来",
+    "明天再试",
+    "明天继续",
+    "再接再厉",
+    "今天没有赢",
+    "没有赢",
+    "未获得",
+    "没有获得",
+    "不是今天",
+    "not a winner",
+    "didn't win",
+    "did not win",
+    "better luck",
+    "try again tomorrow",
+    "come back tomorrow",
+    "sorry",
+    "no luck",
+    "not today",
+    "unfortunately",
+    "no prize",
+)
+_INSTANT_WIN_WIN_KEYWORDS = (
+    "恭喜",
+    "你赢了",
+    "您赢了",
+    "你中奖了",
+    "您中奖了",
+    "已中奖",
+    "中奖啦",
+    "中奖了",
+    "赢得了",
+    "赢得奖品",
+    "领奖",
+    "领取奖品",
+    "领取您的奖品",
+    "领取你的奖品",
+    "兑奖",
+    "congratulations",
+    "congrats",
+    "you won",
+    "you're a winner",
+    "you are a winner",
+    "claim your prize",
+    "claim prize",
+    "winner!",
+)
+
+
+def detect_instant_win_prize(summary: str, *, has_claim_cta: bool = False) -> tuple[bool, str]:
+    """Determine whether an Instant Win result indicates an actual prize win (avoiding boilerplate false positives)."""
+    raw = re.sub(r"\s+", " ", str(summary or "")).strip()
+    if not raw and not has_claim_cta:
+        return False, ""
+
+    cleaned = raw
+    for phrase in _INSTANT_WIN_BOILERPLATE:
+        cleaned = re.sub(re.escape(phrase), " ", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    low = cleaned.lower()
+
+    if any(kw in low for kw in _INSTANT_WIN_LOSE_KEYWORDS):
+        return False, ""
+
+    if has_claim_cta or any(kw in low for kw in _INSTANT_WIN_WIN_KEYWORDS):
+        detail = cleaned[:140] or raw[:140] or "检测到每日即时抽奖中奖提示，请立即前往领奖页面查看！"
+        return True, detail
+    return False, ""
+
+
+def read_edge_browsing_streak_status(
+    profile_dir: Path = EDGE_PROFILE_DIR,
+    today_iso: str | None = None,
+) -> dict[str, Any]:
+    """Read Microsoft Edge native 'Browsing Streak on Edge' (DailyCheckIn_Edge) state from Preferences."""
+    result: dict[str, Any] = {
+        "enrolled": False,
+        "found": False,
+        "progress": 0,
+        "daily_usage_minutes": 0,
+        "daily_minutes_max": 30,
+        "report_per_minutes": 5,
+        "complete": False,
+        "completed_today": False,
+    }
+    # Read Edge's native usage minute counter from Local State -> edge_rewards_usage_reporter
+    local_state_path = profile_dir / "Local State"
+    if local_state_path.is_file():
+        try:
+            ls_data = json.loads(local_state_path.read_text(encoding="utf-8"))
+            if isinstance(ls_data, dict):
+                reporter = ls_data.get("edge_rewards_usage_reporter")
+                if isinstance(reporter, dict):
+                    result["daily_usage_minutes"] = max(0, int(reporter.get("daily_usage_minutes", 0) or 0))
+        except Exception:
+            pass
+
+    pref_path = profile_dir / "Default" / "Preferences"
+    if not pref_path.is_file():
+        return result
+    try:
+        data = json.loads(pref_path.read_text(encoding="utf-8"))
+    except Exception:
+        return result
+    if not isinstance(data, dict):
+        return result
+
+    streak_cfg = data.get("edge_rewards_browsing_streak")
+    if isinstance(streak_cfg, dict):
+        result["enrolled"] = bool(streak_cfg.get("enrolled", False))
+
+    edge_rewards = data.get("edge_rewards")
+    if not isinstance(edge_rewards, dict):
+        return result
+
+    candidates: list[dict[str, Any]] = []
+    for key in ("promotions", "hva_promotions"):
+        items = edge_rewards.get(key)
+        if isinstance(items, list):
+            candidates.extend(p for p in items if isinstance(p, dict))
+
+    target_iso = today_iso or date.today().isoformat()
+    for promo in candidates:
+        name = str(promo.get("name", "") or "").lower()
+        attrs = promo.get("attributes") if isinstance(promo.get("attributes"), dict) else {}
+        offer_id = str(attrs.get("offerid", "") or "").lower()
+        if name != "edge_browsing_streak_flight" and offer_id != "dailycheckin_edge":
+            continue
+        result["found"] = True
+        try:
+            result["progress"] = int(attrs.get("progress", 0) or 0)
+        except (TypeError, ValueError):
+            result["progress"] = 0
+        try:
+            dmax = int(attrs.get("daily_minutes_max", 30) or 30)
+            result["daily_minutes_max"] = dmax if dmax > 0 else 30
+        except (TypeError, ValueError):
+            result["daily_minutes_max"] = 30
+        try:
+            rpm = int(attrs.get("report_per_minutes", 5) or 5)
+            result["report_per_minutes"] = rpm if rpm > 0 else 5
+        except (TypeError, ValueError):
+            result["report_per_minutes"] = 5
+
+        is_complete = str(attrs.get("complete", "")).lower() == "true"
+        result["complete"] = is_complete
+        last_comp = str(attrs.get("lastcompletedate", "") or "").strip()
+        if last_comp and not last_comp.startswith(("9999-", "0001-", "1970-")):
+            try:
+                dt = datetime.fromisoformat(last_comp.replace("Z", "+00:00"))
+                comp_day = dt.astimezone().date().isoformat() if dt.tzinfo is not None else dt.date().isoformat()
+                if comp_day == target_iso:
+                    result["completed_today"] = True
+            except ValueError:
+                if last_comp.startswith(target_iso):
+                    result["completed_today"] = True
+        break
+
+    return result
+
+
 def build_edge_launch_args(
     bypass_proxy: bool = True,
     window_mode: str = "minimized",
+    allow_edge_metrics: bool = False,
 ) -> list[str]:
     """Build Chromium/Edge flags for lock-screen stability, low disk cache, and non-intrusive window."""
     if window_mode == "small_corner":
@@ -381,15 +574,20 @@ def build_edge_launch_args(
         # Keep dedicated profile compact (~3-5 MB)
         "--disk-cache-size=1048576",
         "--media-cache-size=1048576",
-        "--disable-metrics",
-        "--disable-metrics-reporting",
+    ]
+    if not allow_edge_metrics:
+        args.extend([
+            "--disable-metrics",
+            "--disable-metrics-reporting",
+            "--disable-extensions",
+        ])
+    args.extend([
         "--disable-component-update",
-        "--disable-extensions",
         "--no-first-run",
         "--no-default-browser-check",
         *size_args,
         "--lang=zh-CN",
-    ]
+    ])
     if window_mode == "minimized":
         args.append("--mute-audio")
     if bypass_proxy:
@@ -397,12 +595,24 @@ def build_edge_launch_args(
     return args
 
 
-def prune_edge_profile_cache(profile_dir: Path) -> int:
+_EDGE_METRICS_KEEP_PATHS = {
+    "BrowserMetrics",
+    "BrowserMetrics-spare.pma",
+    "Edge Signal Triggers",
+    "Edge Sidebar",
+    "Default/Extensions",
+    "Default/ExtensionActivityEdge",
+}
+
+
+def prune_edge_profile_cache(profile_dir: Path, keep_metrics: bool = False) -> int:
     """Remove disposable Edge HTTP/GPU/metrics caches while preserving Cookies and login data."""
     if not profile_dir.is_dir():
         return 0
     removed_bytes = 0
     for rel in _DISPOSABLE_PROFILE_PATHS:
+        if keep_metrics and rel in _EDGE_METRICS_KEEP_PATHS:
+            continue
         target = profile_dir / rel
         if not target.exists():
             continue
@@ -470,6 +680,18 @@ class EdgeBrowserSession:
         self._watchdog_stop = threading.Event()
         self._watchdog_thread: threading.Thread | None = None
         self.last_desktop_rewards_ok: bool = True
+        self.last_instant_win_ok: bool = True
+        self.last_instant_win_won: bool = False
+        self.last_instant_win_prize_detail: str = ""
+        self._logged_edge_30m_upgrade: bool = False
+
+    def effective_window_mode(self, force_visible: bool = False) -> str:
+        """Resolve effective Edge window mode (upgrades minimized -> small_corner when 30-min Edge streak is active)."""
+        if force_visible:
+            return "normal"
+        if self.config.enable_edge_browse_30min and self.config.edge_window_mode == "minimized":
+            return "small_corner"
+        return self.config.edge_window_mode
 
     def _cdp_http_url(self, path: str) -> str:
         return f"http://127.0.0.1:{self._debug_port}{path}"
@@ -489,7 +711,7 @@ class EdgeBrowserSession:
             return []
 
     def _open_new_tab(self, url: str = "about:blank", *, background: bool | None = None) -> CDPPageClient:
-        use_bg = (self.config.edge_window_mode == "minimized") if background is None else background
+        use_bg = (self.effective_window_mode() == "minimized") if background is None else background
         if use_bg and self._page is not None and not self._page.is_closed:
             try:
                 res = self._page.send(
@@ -509,7 +731,7 @@ class EdgeBrowserSession:
                     if ws_url:
                         tab = CDPPageClient(ws_url, target_id=target_id)
                         tab.enable_domains()
-                        if self.config.edge_window_mode == "minimized" and use_bg:
+                        if self.effective_window_mode() == "minimized" and use_bg:
                             self._install_same_tab_guard(tab, register_on_new_doc=True)
                         return tab
             except Exception as exc:
@@ -568,20 +790,37 @@ class EdgeBrowserSession:
         if not edge_path:
             raise RuntimeError("未检测到本地 Microsoft Edge，请在配置页手动指定 msedge.exe 路径。")
 
-        mode = "normal" if force_visible else self.config.edge_window_mode
+        mode = self.effective_window_mode(force_visible=force_visible)
+        allow_metrics = bool(self.config.enable_edge_browse_30min)
+        if (
+            allow_metrics
+            and not force_visible
+            and self.config.edge_window_mode == "minimized"
+            and not self._logged_edge_30m_upgrade
+        ):
+            self._logged_edge_30m_upgrade = True
+            self.logger.info(
+                "已启用「每日 Edge 浏览 %d 分钟」，本次自动以右下角小窗 (small_corner) 并开启 Edge 统计运行，以确保微软正常累计时长。",
+                self.config.edge_browse_target_minutes,
+            )
         _prepare_profile_preferences(self.profile_dir)
         self._debug_port = _find_free_local_port()
         cmd = [
             edge_path,
             f"--remote-debugging-port={self._debug_port}",
             f"--user-data-dir={self.profile_dir}",
-            *build_edge_launch_args(bypass_proxy=self.config.bypass_proxy, window_mode=mode),
+            *build_edge_launch_args(
+                bypass_proxy=self.config.bypass_proxy,
+                window_mode=mode,
+                allow_edge_metrics=allow_metrics,
+            ),
             "about:blank",
         ]
         self.logger.info(
-            "启动独立 Edge 窗口 (原生CDP 端口=%d, 模式=%s, 直连=%s): %s",
+            "启动独立 Edge 窗口 (原生CDP 端口=%d, 模式=%s, Edge统计=%s, 直连=%s): %s",
             self._debug_port,
             mode,
+            "开启" if allow_metrics else "关闭",
             self.config.bypass_proxy,
             edge_path,
         )
@@ -788,7 +1027,7 @@ class EdgeBrowserSession:
 
     def _ensure_minimized_if_needed(self) -> None:
         """Keep Edge minimized when configured, self-healing if Chromium ever restored it."""
-        if self.config.edge_window_mode != "minimized":
+        if self.effective_window_mode() != "minimized":
             return
         if self._page is None or self._page.is_closed:
             return
@@ -870,7 +1109,10 @@ class EdgeBrowserSession:
         self._debug_port = 0
         # Give OS a brief moment to release file handles, then prune pure cache/metrics folders
         time.sleep(0.3)
-        freed = prune_edge_profile_cache(self.profile_dir)
+        freed = prune_edge_profile_cache(
+            self.profile_dir,
+            keep_metrics=bool(self.config.enable_edge_browse_30min),
+        )
         if freed > 1024 * 1024:
             self.logger.info("已自动清理专属 Edge 临时缓存 %.1f MB（登录态已保留）。", freed / (1024 * 1024))
 
@@ -1276,7 +1518,7 @@ class EdgeBrowserSession:
     ) -> None:
         try:
             pick_idx = random.randint(0, 4)
-            stay_same_tab = self.config.edge_window_mode == "minimized"
+            stay_same_tab = self.effective_window_mode() == "minimized"
             js_locate = f"""
             (() => {{
                 const videoPatterns = [
@@ -1592,7 +1834,7 @@ class EdgeBrowserSession:
                 }}
             }}
         """
-        stay_same_tab = self.config.edge_window_mode == "minimized"
+        stay_same_tab = self.effective_window_mode() == "minimized"
         js_find_and_scroll = f"""
         (() => {{
             {js_locator_body}
@@ -1892,7 +2134,7 @@ class EdgeBrowserSession:
             return 0
 
         attempted = 0
-        stay_same_tab = self.config.edge_window_mode == "minimized"
+        stay_same_tab = self.effective_window_mode() == "minimized"
         for item in actions:
             if check_cancel:
                 check_cancel()
@@ -1964,7 +2206,7 @@ class EdgeBrowserSession:
         orig_ua: str = "",
     ) -> int:
         attempted = 0
-        stay_same_tab = self.config.edge_window_mode == "minimized"
+        stay_same_tab = self.effective_window_mode() == "minimized"
         for idx, card in enumerate(cards, start=1):
             if check_cancel:
                 check_cancel()
@@ -2072,6 +2314,240 @@ class EdgeBrowserSession:
             finally:
                 self._close_tab(tab)
         return False
+
+    def nudge_active_browsing(
+        self,
+        check_cancel: Callable[[], None] | None = None,
+    ) -> bool:
+        """Perform gentle mouse move + scroll on active tab so Edge's usage timer stays active."""
+        if self._page is None or self._page.is_closed:
+            return False
+        if check_cancel:
+            check_cancel()
+        try:
+            rx = random.randint(120, 420)
+            ry = random.randint(100, 300)
+            delta_y = random.randint(120, 320) * random.choice([1, 1, -1])
+            self._page.mouse_move(rx, ry, steps=3)
+            self._page.mouse_wheel(rx, ry, delta_y)
+            return True
+        except TaskCancelledError:
+            raise
+        except Exception:
+            return False
+
+    def browse_edge_keepalive_step(
+        self,
+        page_index: int = 0,
+        check_cancel: Callable[[], None] | None = None,
+    ) -> None:
+        """Visit a lightweight Bing/MSN/Rewards page and scroll gently during Edge 30-min top-up."""
+        page = self.page
+        if check_cancel:
+            check_cancel()
+        target_url = EDGE_BROWSE_URLS[page_index % len(EDGE_BROWSE_URLS)]
+        try:
+            page.navigate(target_url, wait_ready_timeout=25.0)
+            self._sleep_checked(random.uniform(2.0, 3.5), check_cancel)
+            self.check_page_health(page)
+            for _ in range(random.randint(1, 3)):
+                if check_cancel:
+                    check_cancel()
+                self.nudge_active_browsing(check_cancel=check_cancel)
+                self._sleep_checked(random.uniform(1.0, 2.2), check_cancel)
+        except (TaskCancelledError, LoginRequiredError, HumanVerificationRequiredError):
+            raise
+        except Exception as exc:
+            self.logger.debug("Edge 活跃浏览轮换页面忽略非致命异常 (%s): %s", target_url, exc)
+
+    def _wait_for_instant_win_ready(
+        self,
+        page: CDPPageClient,
+        timeout: float = 15.0,
+        check_cancel: Callable[[], None] | None = None,
+    ) -> bool:
+        """Wait until section#instantwin hydrates on rewards.bing.com/sweeps/*/bonus."""
+        js_ready = """
+        (() => {
+            const sec = document.querySelector('section#instantwin');
+            if (!sec) return false;
+            if (sec.querySelector('.animate-pulse')) return false;
+            const hasInteractive = Boolean(sec.querySelector('button, a[href], [role="button"], [role="link"]'));
+            const txt = (sec.innerText || '').trim();
+            return hasInteractive || txt.length > 20;
+        })()
+        """
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if check_cancel:
+                check_cancel()
+            try:
+                if page.evaluate(js_ready, timeout=4.0):
+                    return True
+            except Exception:
+                pass
+            time.sleep(0.35)
+        return False
+
+    def complete_instant_win(
+        self,
+        check_cancel: Callable[[], None] | None = None,
+        max_plays: int = 5,
+    ) -> tuple[bool, int, str]:
+        """Play available FREE daily Instant Win chances on rewards.bing.com/sweeps/*/bonus.
+
+        Strictly clicks ONLY free play buttons inside section#instantwin (heroState === 'playAvailable'),
+        never clicks any point-redemption or paid sweepstakes entry buttons.
+        Returns (page_ok, plays_done, summary_text).
+        """
+        page = self.page
+        if check_cancel:
+            check_cancel()
+        self._ensure_minimized_if_needed()
+        self.last_instant_win_ok = False
+        self.last_instant_win_won = False
+        self.last_instant_win_prize_detail = ""
+
+        js_find_free_play = r"""
+        (() => {
+            const sec = document.querySelector('section#instantwin');
+            if (!sec) return { foundSection: false, playable: false, summary: '' };
+            const secText = (sec.innerText || '').replace(/\s+/g, ' ').trim();
+            const panel = sec.querySelector('.react-aria-DisclosurePanel') || sec;
+            const forbidden = ['兑换', '积分换', '消耗', '购买', 'redeem', 'points', 'pts', 'enter with'];
+
+            const btns = Array.from(panel.querySelectorAll('button'));
+            for (const btn of btns) {
+                if (btn.disabled) continue;
+                if (btn.getAttribute('aria-disabled') === 'true' || btn.getAttribute('data-disabled') === 'true') {
+                    continue;
+                }
+                if (btn.getAttribute('aria-expanded') !== null) continue;
+                const txt = (btn.innerText || btn.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+                const low = txt.toLowerCase();
+                if (!txt) continue;
+                if (forbidden.some(w => low.includes(w))) continue;
+                btn.scrollIntoView({ block: 'center', behavior: 'instant' });
+                const r = btn.getBoundingClientRect();
+                if (r.width <= 0 || r.height <= 0) continue;
+                return {
+                    foundSection: true,
+                    playable: true,
+                    cx: r.left + r.width / 2,
+                    cy: r.top + r.height / 2,
+                    buttonText: txt.slice(0, 80),
+                    summary: secText.slice(0, 140),
+                };
+            }
+            return {
+                foundSection: true,
+                playable: false,
+                summary: secText.slice(0, 140),
+            };
+        })()
+        """
+
+        plays_done = 0
+        last_summary = ""
+        try:
+            self.logger.info("打开微软 Rewards 即时抽奖页检查今日免费抽奖次数...")
+            page.navigate(REWARDS_INSTANT_WIN_URL, wait_ready_timeout=25.0)
+            hydrated = self._wait_for_instant_win_ready(page, timeout=15.0, check_cancel=check_cancel)
+            self._sleep_checked(random.uniform(1.2, 2.0), check_cancel)
+            self.check_page_health(page)
+
+            if not hydrated:
+                self.logger.warning("即时抽奖页面未在预期时间内完成渲染，本次不标记已完成。")
+                return False, 0, "页面未加载完成"
+
+            for _ in range(max(1, int(max_plays))):
+                if check_cancel:
+                    check_cancel()
+                info = page.evaluate(js_find_free_play, timeout=6.0)
+                if not isinstance(info, dict) or not info.get("foundSection"):
+                    self.logger.warning("未在抽奖页面找到 section#instantwin 区块。")
+                    return False, plays_done, last_summary
+
+                last_summary = str(info.get("summary", "") or "")
+                if not info.get("playable"):
+                    break
+
+                btn_text = str(info.get("buttonText", "") or "立即抽奖")
+                cx = float(info.get("cx", 0))
+                cy = float(info.get("cy", 0))
+                self.logger.info("检测到免费即时抽奖按钮「%s」，点击参与第 %d 次抽奖...", btn_text, plays_done + 1)
+                before_text = last_summary
+                page.mouse_click(cx, cy)
+                plays_done += 1
+
+                # Wait for Next.js Server Action playInstantWinForCampaign + router.refresh() to settle
+                settle_deadline = time.monotonic() + 15.0
+                self._sleep_checked(2.0, check_cancel)
+                while time.monotonic() < settle_deadline:
+                    if check_cancel:
+                        check_cancel()
+                    try:
+                        after = page.evaluate(
+                            """
+                            (() => {
+                                const sec = document.querySelector('section#instantwin');
+                                if (!sec) return { pending: false, text: '' };
+                                const pending = Boolean(
+                                    sec.querySelector('[data-pending="true"], [role="progressbar"], .animate-spin, .animate-pulse')
+                                );
+                                const text = (sec.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 140);
+                                const hasBtn = Boolean(
+                                    Array.from((sec.querySelector('.react-aria-DisclosurePanel') || sec).querySelectorAll('button'))
+                                        .find(b => !b.disabled && b.getAttribute('aria-disabled') !== 'true' && b.getAttribute('aria-expanded') === null)
+                                );
+                                return { pending, text, hasBtn };
+                            })()
+                            """,
+                            timeout=5.0,
+                        )
+                        if isinstance(after, dict):
+                            cur_txt = str(after.get("text", "") or "")
+                            if cur_txt:
+                                last_summary = cur_txt
+                            if not after.get("pending") and (not after.get("hasBtn") or cur_txt != before_text):
+                                break
+                    except Exception:
+                        pass
+                    time.sleep(0.5)
+
+                self._sleep_checked(random.uniform(1.8, 3.0), check_cancel)
+
+            self.last_instant_win_ok = True
+            has_claim_cta = False
+            try:
+                claim_check = page.evaluate(
+                    """
+                    (() => {
+                        const sec = document.querySelector('section#instantwin');
+                        if (!sec) return false;
+                        const links = Array.from(sec.querySelectorAll('a[href], button'));
+                        return links.some(el => {
+                            const href = (el.href || el.getAttribute('href') || '').toLowerCase();
+                            const txt = (el.innerText || el.getAttribute('aria-label') || '').toLowerCase();
+                            return href.includes('claim') || txt.includes('领取奖品') || txt.includes('领奖') || txt.includes('claim your prize') || txt.includes('claim prize');
+                        });
+                    })()
+                    """,
+                    timeout=4.0,
+                )
+                has_claim_cta = bool(claim_check)
+            except Exception:
+                has_claim_cta = False
+            won, prize_detail = detect_instant_win_prize(last_summary, has_claim_cta=has_claim_cta)
+            self.last_instant_win_won = bool(won)
+            self.last_instant_win_prize_detail = prize_detail
+            return True, plays_done, last_summary
+        finally:
+            try:
+                if not page.is_closed:
+                    page.navigate(BING_CN_URL, wait_ready_timeout=20.0)
+            except Exception:
+                pass
 
     def capture_mobile_oauth_code(
         self,

@@ -29,6 +29,7 @@ WM_TRAYICON = WM_USER + 20
 WM_LBUTTONUP = 0x0202
 WM_LBUTTONDBLCLK = 0x0203
 WM_RBUTTONUP = 0x0205
+NIN_BALLOONUSERCLICK = WM_USER + 5
 TRAY_RETRY_TIMER_ID = 1
 TRAY_WINDOW_TITLE = "BingRewardsAssistantTrayHost"
 ASFW_ANY = 0xFFFFFFFF
@@ -42,6 +43,7 @@ NIF_ICON = 0x00000002
 NIF_TIP = 0x00000004
 NIF_INFO = 0x00000010
 NIIF_INFO = 0x00000001
+NIIF_WARNING = 0x00000002
 
 MF_STRING = 0x00000000
 MF_SEPARATOR = 0x00000800
@@ -294,6 +296,7 @@ class WindowsTrayIcon:
         on_pause: Callable[[], None],
         on_exit: Callable[[], None],
         logger: logging.Logger | None = None,
+        on_balloon_click: Callable[[], None] | None = None,
     ) -> None:
         self._title = title[:127]
         self._on_show = on_show
@@ -301,6 +304,7 @@ class WindowsTrayIcon:
         self._on_pause = on_pause
         self._on_exit = on_exit
         self._logger = logger
+        self._on_balloon_click = on_balloon_click
 
         self._hwnd: HWND | None = None
         self._hicon: HICON | None = None
@@ -332,13 +336,13 @@ class WindowsTrayIcon:
                 nid.szTip = self._title
                 _shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid))
 
-    def notify(self, message: str, title: str = "Bing Rewards 助手") -> None:
+    def notify(self, message: str, title: str = "Bing Rewards 助手", *, urgent: bool = False) -> None:
         with self._lock:
             if self._hwnd and self._icon_added and not self._stopped:
                 nid = self._make_nid(NIF_INFO)
                 nid.szInfo = message[:255]
                 nid.szInfoTitle = title[:63]
-                nid.dwInfoFlags = NIIF_INFO
+                nid.dwInfoFlags = NIIF_WARNING if urgent else NIIF_INFO
                 _shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid))
 
     def stop(self) -> None:
@@ -453,6 +457,12 @@ class WindowsTrayIcon:
             return 0
         if msg == WM_TRAYICON:
             event = lparam & 0xFFFF
+            if event == NIN_BALLOONUSERCLICK:
+                if self._on_balloon_click is not None:
+                    self._on_balloon_click()
+                else:
+                    self._on_show()
+                return 0
             if event in (WM_LBUTTONUP, WM_LBUTTONDBLCLK):
                 self._on_show()
                 return 0

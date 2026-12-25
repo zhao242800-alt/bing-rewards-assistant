@@ -36,6 +36,11 @@ class DailyState:
     more_act_points: int = 0
     more_act_max_points: int = 0
     desktop_rewards_done: bool = False
+    edge_browse_seconds: int = 0
+    edge_browse_done: bool = False
+    instant_win_done: bool = False
+    instant_win_won: bool = False
+    instant_win_result: str = ""
     cooldown_until: float = 0.0
     scheduled_time: str = ""  # HH:MM chosen randomly for today
     schedule_triggered: bool = False
@@ -99,6 +104,11 @@ class StateStore:
                     more_act_points INTEGER NOT NULL DEFAULT 0,
                     more_act_max_points INTEGER NOT NULL DEFAULT 0,
                     desktop_rewards_done INTEGER NOT NULL DEFAULT 0,
+                    edge_browse_seconds INTEGER NOT NULL DEFAULT 0,
+                    edge_browse_done INTEGER NOT NULL DEFAULT 0,
+                    instant_win_done INTEGER NOT NULL DEFAULT 0,
+                    instant_win_won INTEGER NOT NULL DEFAULT 0,
+                    instant_win_result TEXT NOT NULL DEFAULT '',
                     cooldown_until REAL NOT NULL DEFAULT 0.0,
                     scheduled_time TEXT NOT NULL DEFAULT '',
                     schedule_triggered INTEGER NOT NULL DEFAULT 0,
@@ -121,6 +131,11 @@ class StateStore:
                 ("more_act_points", "INTEGER NOT NULL DEFAULT 0"),
                 ("more_act_max_points", "INTEGER NOT NULL DEFAULT 0"),
                 ("desktop_rewards_done", "INTEGER NOT NULL DEFAULT 0"),
+                ("edge_browse_seconds", "INTEGER NOT NULL DEFAULT 0"),
+                ("edge_browse_done", "INTEGER NOT NULL DEFAULT 0"),
+                ("instant_win_done", "INTEGER NOT NULL DEFAULT 0"),
+                ("instant_win_won", "INTEGER NOT NULL DEFAULT 0"),
+                ("instant_win_result", "TEXT NOT NULL DEFAULT ''"),
             ]
             for col_name, col_def in migrations:
                 if col_name not in existing_cols:
@@ -169,31 +184,7 @@ class StateStore:
                 state = DailyState(day=target_day, updated_at=time.time())
                 self._upsert_locked(conn, state)
                 return state
-            return DailyState(
-                day=row["day"],
-                pc_points=int(row["pc_points"]),
-                pc_max_points=int(row["pc_max_points"]),
-                pc_searches_done=int(row["pc_searches_done"]),
-                slack_searches=int(row["slack_searches"]),
-                mobile_checkin_done=bool(row["mobile_checkin_done"]),
-                mobile_read_count=int(row["mobile_read_count"]),
-                mobile_read_points=int(row["mobile_read_points"]),
-                mobile_read_max_points=int(row["mobile_read_max_points"]),
-                daily_set_done=int(row["daily_set_done"]),
-                daily_set_total=int(row["daily_set_total"]),
-                daily_set_points=int(row["daily_set_points"]),
-                daily_set_max_points=int(row["daily_set_max_points"]),
-                more_act_done=int(row["more_act_done"]),
-                more_act_total=int(row["more_act_total"]),
-                more_act_points=int(row["more_act_points"]),
-                more_act_max_points=int(row["more_act_max_points"]),
-                desktop_rewards_done=bool(row["desktop_rewards_done"]),
-                cooldown_until=float(row["cooldown_until"]),
-                scheduled_time=str(row["scheduled_time"]),
-                schedule_triggered=bool(row["schedule_triggered"]),
-                completed=bool(row["completed"]),
-                updated_at=float(row["updated_at"]),
-            )
+            return self._row_to_state(row)
 
     def save_daily_state(self, state: DailyState) -> None:
         state.updated_at = time.time()
@@ -238,6 +229,11 @@ class StateStore:
             more_act_points=int(row["more_act_points"]),
             more_act_max_points=int(row["more_act_max_points"]),
             desktop_rewards_done=bool(row["desktop_rewards_done"]),
+            edge_browse_seconds=int(row["edge_browse_seconds"]),
+            edge_browse_done=bool(row["edge_browse_done"]),
+            instant_win_done=bool(row["instant_win_done"]),
+            instant_win_won=bool(row["instant_win_won"]),
+            instant_win_result=str(row["instant_win_result"]),
             cooldown_until=float(row["cooldown_until"]),
             scheduled_time=str(row["scheduled_time"]),
             schedule_triggered=bool(row["schedule_triggered"]),
@@ -254,8 +250,10 @@ class StateStore:
                 mobile_checkin_done, mobile_read_count, mobile_read_points, mobile_read_max_points,
                 daily_set_done, daily_set_total, daily_set_points, daily_set_max_points,
                 more_act_done, more_act_total, more_act_points, more_act_max_points,
-                desktop_rewards_done, cooldown_until, scheduled_time, schedule_triggered, completed, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                desktop_rewards_done, edge_browse_seconds, edge_browse_done,
+                instant_win_done, instant_win_won, instant_win_result,
+                cooldown_until, scheduled_time, schedule_triggered, completed, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(day) DO UPDATE SET
                 pc_points = excluded.pc_points,
                 pc_max_points = excluded.pc_max_points,
@@ -274,6 +272,11 @@ class StateStore:
                 more_act_points = excluded.more_act_points,
                 more_act_max_points = excluded.more_act_max_points,
                 desktop_rewards_done = excluded.desktop_rewards_done,
+                edge_browse_seconds = excluded.edge_browse_seconds,
+                edge_browse_done = excluded.edge_browse_done,
+                instant_win_done = excluded.instant_win_done,
+                instant_win_won = excluded.instant_win_won,
+                instant_win_result = excluded.instant_win_result,
                 cooldown_until = excluded.cooldown_until,
                 scheduled_time = excluded.scheduled_time,
                 schedule_triggered = excluded.schedule_triggered,
@@ -299,6 +302,11 @@ class StateStore:
                 state.more_act_points,
                 state.more_act_max_points,
                 int(state.desktop_rewards_done),
+                int(state.edge_browse_seconds),
+                int(state.edge_browse_done),
+                int(state.instant_win_done),
+                int(state.instant_win_won),
+                str(state.instant_win_result or ""),
                 state.cooldown_until,
                 state.scheduled_time,
                 int(state.schedule_triggered),
@@ -320,31 +328,4 @@ class StateStore:
                 "SELECT * FROM daily_state ORDER BY day DESC LIMIT ?",
                 (max(1, int(limit)),),
             ).fetchall()
-            return [
-                DailyState(
-                    day=row["day"],
-                    pc_points=int(row["pc_points"]),
-                    pc_max_points=int(row["pc_max_points"]),
-                    pc_searches_done=int(row["pc_searches_done"]),
-                    slack_searches=int(row["slack_searches"]),
-                    mobile_checkin_done=bool(row["mobile_checkin_done"]),
-                    mobile_read_count=int(row["mobile_read_count"]),
-                    mobile_read_points=int(row["mobile_read_points"]),
-                    mobile_read_max_points=int(row["mobile_read_max_points"]),
-                    daily_set_done=int(row["daily_set_done"]),
-                    daily_set_total=int(row["daily_set_total"]),
-                    daily_set_points=int(row["daily_set_points"]),
-                    daily_set_max_points=int(row["daily_set_max_points"]),
-                    more_act_done=int(row["more_act_done"]),
-                    more_act_total=int(row["more_act_total"]),
-                    more_act_points=int(row["more_act_points"]),
-                    more_act_max_points=int(row["more_act_max_points"]),
-                    desktop_rewards_done=bool(row["desktop_rewards_done"]),
-                    cooldown_until=float(row["cooldown_until"]),
-                    scheduled_time=str(row["scheduled_time"]),
-                    schedule_triggered=bool(row["schedule_triggered"]),
-                    completed=bool(row["completed"]),
-                    updated_at=float(row["updated_at"]),
-                )
-                for row in rows
-            ]
+            return [self._row_to_state(row) for row in rows]

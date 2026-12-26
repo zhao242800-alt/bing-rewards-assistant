@@ -109,8 +109,16 @@ def _acquire_single_instance_mutex():
 
 def main(argv: list[str] | None = None) -> int:
     _mark_boot_entered()
+    dpi_mode = "uninitialized"
+    if sys.platform == "win32":
+        try:
+            from src.win_tray import enable_windows_dpi_awareness
+
+            dpi_mode = enable_windows_dpi_awareness()
+        except Exception:
+            dpi_mode = "error"
     _append_trace(
-        f"[ENTER] exe={sys.executable} | py={sys.version.split()[0]} | cwd={Path.cwd()} | argv={sys.argv[1:]}"
+        f"[ENTER] exe={sys.executable} | py={sys.version.split()[0]} | dpi={dpi_mode} | cwd={Path.cwd()} | argv={sys.argv[1:]}"
     )
 
     parser = argparse.ArgumentParser(description="Bing Rewards 自动化助手")

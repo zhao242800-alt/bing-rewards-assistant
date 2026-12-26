@@ -6,6 +6,7 @@ import ctypes
 import ctypes.wintypes as wintypes
 import logging
 import struct
+import sys
 import threading
 from typing import Callable
 
@@ -108,8 +109,101 @@ class POINT(ctypes.Structure):
 
 
 _user32 = ctypes.windll.user32
+_gdi32 = ctypes.windll.gdi32
 _shell32 = ctypes.WinDLL("shell32", use_last_error=True)
 _kernel32 = ctypes.windll.kernel32
+
+_DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = ctypes.c_void_p(-4)
+_dpi_awareness_mode: str | None = None
+
+
+def enable_windows_dpi_awareness() -> str:
+    """Enable native Windows High-DPI rendering before any Tk/Win32 window is created."""
+    global _dpi_awareness_mode
+    if _dpi_awareness_mode is not None:
+        return _dpi_awareness_mode
+    if sys.platform != "win32":
+        _dpi_awareness_mode = "non-win32"
+        return _dpi_awareness_mode
+
+    # 1. Windows 10 1703+ / Windows 11: Per-Monitor V2 (sharp fonts, titlebar, dialogs on every display)
+    try:
+        set_ctx = _user32.SetProcessDpiAwarenessContext
+        set_ctx.argtypes = [ctypes.c_void_p]
+        set_ctx.restype = wintypes.BOOL
+        if set_ctx(_DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2):
+            _dpi_awareness_mode = "per_monitor_v2"
+            return _dpi_awareness_mode
+    except Exception:
+        pass
+
+    # 2. Windows 8.1+: shcore.SetProcessDpiAwareness (2=Per-Monitor, 1=System)
+    try:
+        shcore = ctypes.windll.shcore
+        shcore.SetProcessDpiAwareness.argtypes = [ctypes.c_int]
+        shcore.SetProcessDpiAwareness.restype = ctypes.c_long
+        for level, name in ((2, "per_monitor"), (1, "system")):
+            hr = int(shcore.SetProcessDpiAwareness(level))
+            if hr == 0:
+                _dpi_awareness_mode = name
+                return _dpi_awareness_mode
+            if (hr & 0xFFFFFFFF) == 0x80070005:  # E_ACCESSDENIED: already configured
+                _dpi_awareness_mode = "already_set"
+                return _dpi_awareness_mode
+    except Exception:
+        pass
+
+    # 3. Legacy Vista/Win7 fallback
+    try:
+        _user32.SetProcessDPIAware.argtypes = []
+        _user32.SetProcessDPIAware.restype = wintypes.BOOL
+        if _user32.SetProcessDPIAware():
+            _dpi_awareness_mode = "legacy_system"
+            return _dpi_awareness_mode
+    except Exception:
+        pass
+
+    _dpi_awareness_mode = "unaware"
+    return _dpi_awareness_mode
+
+
+def get_window_dpi(tk_root=None) -> int:
+    """Return the effective Windows DPI for the given Tk window (or system), clamped to [96, 384]."""
+    if sys.platform != "win32":
+        return 96
+    dpi = 0
+    if tk_root is not None:
+        try:
+            tk_root.update_idletasks()
+            hwnd = _user32.GetParent(tk_root.winfo_id()) or tk_root.winfo_id()
+            if hwnd:
+                get_win_dpi = _user32.GetDpiForWindow
+                get_win_dpi.argtypes = [HWND]
+                get_win_dpi.restype = wintypes.UINT
+                dpi = int(get_win_dpi(hwnd))
+        except Exception:
+            dpi = 0
+    if dpi <= 0:
+        try:
+            get_sys_dpi = _user32.GetDpiForSystem
+            get_sys_dpi.argtypes = []
+            get_sys_dpi.restype = wintypes.UINT
+            dpi = int(get_sys_dpi())
+        except Exception:
+            dpi = 0
+    if dpi <= 0:
+        try:
+            hdc = _user32.GetDC(None)
+            if hdc:
+                try:
+                    dpi = int(_gdi32.GetDeviceCaps(hdc, 88))  # LOGPIXELSX
+                finally:
+                    _user32.ReleaseDC(None, hdc)
+        except Exception:
+            dpi = 0
+    if dpi <= 0:
+        return 96
+    return max(96, min(384, dpi))
 
 _user32.DefWindowProcW.argtypes = [HWND, wintypes.UINT, WPARAM, LPARAM]
 _user32.DefWindowProcW.restype = LRESULT

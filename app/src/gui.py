@@ -11,7 +11,7 @@ import queue
 import threading
 import time
 import tkinter as tk
-from tkinter import filedialog, messagebox, scrolledtext, ttk
+from tkinter import filedialog, font as tkfont, messagebox, scrolledtext, ttk
 from typing import Callable
 import webbrowser
 
@@ -30,7 +30,14 @@ from .updater import (
     trigger_launcher_apply_update,
 )
 from .version import APP_VERSION
-from .win_tray import WindowsTrayIcon, apply_tk_window_icon, destroy_hicon, is_primary_mouse_button_down
+from .win_tray import (
+    WindowsTrayIcon,
+    apply_tk_window_icon,
+    destroy_hicon,
+    enable_windows_dpi_awareness,
+    get_window_dpi,
+    is_primary_mouse_button_down,
+)
 
 MAX_LOG_LINES_IN_UI = 400
 MAX_LOG_LINES_IN_CENTER = 1000
@@ -93,15 +100,30 @@ class BingRewardsApp:
         migrate_legacy_autostart()
         self.config.autostart_enabled = is_autostart_enabled()
 
+        enable_windows_dpi_awareness()
         self.root = tk.Tk()
-        if self._start_minimized:
-            self.root.withdraw()
+        # Keep window hidden while measuring DPI & building UI so DWM never flashes an unpainted black frame
+        self.root.withdraw()
+        self._dpi = get_window_dpi(self.root)
+        self._dpi_scale = max(1.0, self._dpi / 96.0)
+        try:
+            # Lock Tk point-to-pixel scaling to exact Windows logical DPI (prevents EDID distortion)
+            self.root.tk.call("tk", "scaling", self._dpi / 72.0)
+        except tk.TclError:
+            pass
+
+        screen_w = max(800, int(self.root.winfo_screenwidth()))
+        screen_h = max(600, int(self.root.winfo_screenheight()))
+        init_w = min(self._px(860), max(self._px(640), screen_w - self._px(40)))
+        init_h = min(self._px(640), max(self._px(480), screen_h - self._px(80)))
+        min_w = min(self._px(680), init_w)
+        min_h = min(self._px(520), init_h)
+        self._pending_root_size = (init_w, init_h)
+
         self.root.title(f"Bing Rewards 自动化助手 v{APP_VERSION}")
-        self.root.geometry("860x640")
-        self.root.minsize(680, 520)
+        self.root.geometry(f"{init_w}x{init_h}")
+        self.root.minsize(min_w, min_h)
         self._window_hicon: int | None = None
-        if not self._start_minimized:
-            self._window_hicon = apply_tk_window_icon(self.root)
         self.root.attributes("-topmost", self.config.topmost)
         self.root.protocol("WM_DELETE_WINDOW", self._on_window_close)
 
@@ -145,10 +167,8 @@ class BingRewardsApp:
         if self._start_minimized:
             self.root.withdraw()
         else:
-            # Ensure window is shown even if parent launcher passed SW_HIDE
-            self.root.deiconify()
-            self.root.lift()
-            self.root.after(0, self._sync_body_host_now)
+            # Reveal only after all widgets are built and first paint completes (zero black flash)
+            self._reveal_window_smoothly(focus=False)
             # Automatically refresh points info right after window opens
             self.root.after(400, self._auto_refresh_points)
             if self.config.auto_check_update:
@@ -196,9 +216,37 @@ class BingRewardsApp:
 
     # ---------- UI Construction ----------
 
+    def _px(self, logical_px: int) -> int:
+        """Scale a 96-DPI logical pixel count to current display physical pixels."""
+        if logical_px == 0:
+            return 0
+        sign = -1 if logical_px < 0 else 1
+        return sign * max(1, round(abs(logical_px) * self._dpi_scale))
+
     def _build_ui(self) -> None:
         default_font = ("Microsoft YaHei UI", 9)
         self.root.option_add("*Font", default_font)
+        for font_name in (
+            "TkDefaultFont",
+            "TkTextFont",
+            "TkHeadingFont",
+            "TkCaptionFont",
+            "TkTooltipFont",
+            "TkMenuFont",
+        ):
+            try:
+                tkfont.nametofont(font_name).configure(family="Microsoft YaHei UI", size=9)
+            except tk.TclError:
+                pass
+        try:
+            linespace = int(tkfont.nametofont("TkDefaultFont").metrics("linespace"))
+        except tk.TclError:
+            linespace = self._px(18)
+        tv_rowheight = max(linespace + self._px(6), self._px(24))
+        self._style.configure("Treeview", font=default_font, rowheight=tv_rowheight)
+        self._style.configure("Treeview.Heading", font=default_font)
+        self._style.configure("TNotebook.Tab", font=default_font)
+        self._style.configure("TLabelframe.Label", font=default_font)
 
         # Single placed host frame decouples live window drag-resize from synchronous
         # Tk/Win32 child HWND relayout (~10x lower CPU during drag, zero flicker).
@@ -210,12 +258,13 @@ class BingRewardsApp:
         self.root.bind("<Button-1>", self._on_user_entered_app, add="+")
         self.root.bind("<Key>", self._on_user_entered_app, add="+")
 
+        pad10 = self._px(10)
         self.notebook = ttk.Notebook(self._body_host)
-        self.notebook.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
+        self.notebook.pack(fill=tk.BOTH, expand=True, padx=pad10, pady=pad10)
 
-        self.dashboard_tab = ttk.Frame(self.notebook, padding=10)
-        self.log_center_tab = ttk.Frame(self.notebook, padding=10)
-        self.settings_tab = ttk.Frame(self.notebook, padding=10)
+        self.dashboard_tab = ttk.Frame(self.notebook, padding=pad10)
+        self.log_center_tab = ttk.Frame(self.notebook, padding=pad10)
+        self.settings_tab = ttk.Frame(self.notebook, padding=pad10)
         self.notebook.add(self.dashboard_tab, text=" 主控台 ")
         self.notebook.add(self.log_center_tab, text=" 日志中心 ")
         self.notebook.add(self.settings_tab, text=" 参数设置 ")
@@ -283,11 +332,11 @@ class BingRewardsApp:
 
     def _on_dashboard_configure(self, event: tk.Event) -> None:
         w = int(event.width)
-        if w < 200 or abs(w - self._dash_wrap_w) < 8:
+        if w < self._px(200) or abs(w - self._dash_wrap_w) < self._px(8):
             return
         self._dash_wrap_w = w
-        full_wrap = max(240, w - 48)
-        card_wrap = max(140, (w - 64) // 2)
+        full_wrap = max(self._px(240), w - self._px(48))
+        card_wrap = max(self._px(140), (w - self._px(64)) // 2)
         for lbl in self._dash_full_wrap_labels:
             try:
                 lbl.configure(wraplength=full_wrap)
@@ -300,9 +349,10 @@ class BingRewardsApp:
                 pass
 
     def _build_dashboard_tab(self) -> None:
+        p4, p5, p6, p8, p10 = self._px(4), self._px(5), self._px(6), self._px(8), self._px(10)
         # Top status bar
-        top_frame = ttk.LabelFrame(self.dashboard_tab, text="运行状态与定时", padding=10)
-        top_frame.pack(fill=tk.X, pady=(0, 8))
+        top_frame = ttk.LabelFrame(self.dashboard_tab, text="运行状态与定时", padding=p10)
+        top_frame.pack(fill=tk.X, pady=(0, p8))
 
         status_row = ttk.Frame(top_frame)
         status_row.pack(fill=tk.X)
@@ -322,14 +372,14 @@ class BingRewardsApp:
             textvariable=self.balance_var,
             font=("Microsoft YaHei UI", 9, "bold"),
             foreground="#0B6A0B",
-        ).pack(side=tk.LEFT, padx=(16, 0))
+        ).pack(side=tk.LEFT, padx=(self._px(16), 0))
 
         self.update_btn = ttk.Button(
             status_row,
             text=f"检查更新 (v{APP_VERSION})",
             command=self._on_check_update_clicked,
         )
-        self.update_btn.pack(side=tk.RIGHT, padx=(10, 0))
+        self.update_btn.pack(side=tk.RIGHT, padx=(p10, 0))
 
         self.schedule_status_var = tk.StringVar(value="定时初始化中...")
         ttk.Label(
@@ -340,109 +390,110 @@ class BingRewardsApp:
 
         self.detail_var = tk.StringVar(value="等待启动")
         detail_lbl = ttk.Label(
-            top_frame, textvariable=self.detail_var, foreground="#333333", wraplength=720, justify=tk.LEFT
+            top_frame, textvariable=self.detail_var, foreground="#333333", wraplength=self._px(720), justify=tk.LEFT
         )
-        detail_lbl.pack(anchor=tk.W, fill=tk.X, pady=(4, 0))
+        detail_lbl.pack(anchor=tk.W, fill=tk.X, pady=(p4, 0))
         self._dash_full_wrap_labels.append(detail_lbl)
 
         # Progress cards (3x2 grid: PC Search | Daily Set | Edge 30-Min | Desktop & Instant Win | Mobile Check-in | Mobile Read)
         cards_frame = ttk.Frame(self.dashboard_tab)
-        cards_frame.pack(fill=tk.X, pady=(0, 8))
+        cards_frame.pack(fill=tk.X, pady=(0, p8))
         cards_frame.columnconfigure(0, weight=1, uniform="dash_cards")
         cards_frame.columnconfigure(1, weight=1, uniform="dash_cards")
 
+        card_wrap_init = self._px(340)
         # Row 0, Col 0: PC Search
-        pc_card = ttk.LabelFrame(cards_frame, text="PC 搜索进度", padding=6)
-        pc_card.grid(row=0, column=0, sticky="nsew", padx=(0, 4), pady=(0, 6))
+        pc_card = ttk.LabelFrame(cards_frame, text="PC 搜索进度", padding=p6)
+        pc_card.grid(row=0, column=0, sticky="nsew", padx=(0, p4), pady=(0, p6))
         self.pc_prog_text = tk.StringVar(value="0 / 60 分 (已搜 0 次)")
-        pc_lbl = ttk.Label(pc_card, textvariable=self.pc_prog_text, wraplength=340, justify=tk.LEFT)
+        pc_lbl = ttk.Label(pc_card, textvariable=self.pc_prog_text, wraplength=card_wrap_init, justify=tk.LEFT)
         pc_lbl.pack(anchor=tk.W, fill=tk.X)
         self._dash_card_wrap_labels.append(pc_lbl)
         self.pc_progressbar = ttk.Progressbar(pc_card, maximum=60, value=0)
-        self.pc_progressbar.pack(fill=tk.X, pady=(5, 0))
+        self.pc_progressbar.pack(fill=tk.X, pady=(p5, 0))
 
         # Row 0, Col 1: Daily Set & More Activities
-        daily_set_card = ttk.LabelFrame(cards_frame, text="每日任务与更多活动", padding=6)
-        daily_set_card.grid(row=0, column=1, sticky="nsew", padx=(4, 0), pady=(0, 6))
+        daily_set_card = ttk.LabelFrame(cards_frame, text="每日任务与更多活动", padding=p6)
+        daily_set_card.grid(row=0, column=1, sticky="nsew", padx=(p4, 0), pady=(0, p6))
         self.daily_set_text = tk.StringVar(value="每日集 0/3 (0/30分) · 更多活动 0/0")
-        daily_lbl = ttk.Label(daily_set_card, textvariable=self.daily_set_text, wraplength=340, justify=tk.LEFT)
+        daily_lbl = ttk.Label(daily_set_card, textvariable=self.daily_set_text, wraplength=card_wrap_init, justify=tk.LEFT)
         daily_lbl.pack(anchor=tk.W, fill=tk.X)
         self._dash_card_wrap_labels.append(daily_lbl)
         self.daily_set_progressbar = ttk.Progressbar(daily_set_card, maximum=30, value=0)
-        self.daily_set_progressbar.pack(fill=tk.X, pady=(5, 0))
+        self.daily_set_progressbar.pack(fill=tk.X, pady=(p5, 0))
 
         # Row 1, Col 0: Edge 30-Min Browsing Streak (dedicated card with progress bar)
-        edge_card = ttk.LabelFrame(cards_frame, text="Edge 使用时长任务", padding=6)
-        edge_card.grid(row=1, column=0, sticky="nsew", padx=(0, 4), pady=(0, 6))
+        edge_card = ttk.LabelFrame(cards_frame, text="Edge 使用时长任务", padding=p6)
+        edge_card.grid(row=1, column=0, sticky="nsew", padx=(0, p4), pady=(0, p6))
         self.edge_browse_text = tk.StringVar(value="已累计：0 分 0 秒 / 30 分钟")
         self.edge_browse_label = ttk.Label(
-            edge_card, textvariable=self.edge_browse_text, foreground="#333333", wraplength=340, justify=tk.LEFT
+            edge_card, textvariable=self.edge_browse_text, foreground="#333333", wraplength=card_wrap_init, justify=tk.LEFT
         )
         self.edge_browse_label.pack(anchor=tk.W, fill=tk.X)
         self._dash_card_wrap_labels.append(self.edge_browse_label)
         self.edge_browse_progressbar = ttk.Progressbar(edge_card, maximum=1800, value=0)
-        self.edge_browse_progressbar.pack(fill=tk.X, pady=(5, 0))
+        self.edge_browse_progressbar.pack(fill=tk.X, pady=(p5, 0))
 
         # Row 1, Col 1: Desktop Rewards & Daily Free Instant Win
-        extra_card = ttk.LabelFrame(cards_frame, text="桌面奖励与免费抽奖", padding=6)
-        extra_card.grid(row=1, column=1, sticky="nsew", padx=(4, 0), pady=(0, 6))
+        extra_card = ttk.LabelFrame(cards_frame, text="桌面奖励与免费抽奖", padding=p6)
+        extra_card.grid(row=1, column=1, sticky="nsew", padx=(p4, 0), pady=(0, p6))
         self.extra_tasks_text = tk.StringVar(value="桌面任务：待查")
         self.extra_tasks_label = ttk.Label(
-            extra_card, textvariable=self.extra_tasks_text, foreground="#555555", wraplength=340, justify=tk.LEFT
+            extra_card, textvariable=self.extra_tasks_text, foreground="#555555", wraplength=card_wrap_init, justify=tk.LEFT
         )
         self.extra_tasks_label.pack(anchor=tk.W, fill=tk.X)
         self._dash_card_wrap_labels.append(self.extra_tasks_label)
         self.instant_win_text = tk.StringVar(value="免费抽奖：待查")
         self.instant_win_label = ttk.Label(
-            extra_card, textvariable=self.instant_win_text, foreground="#555555", wraplength=340, justify=tk.LEFT
+            extra_card, textvariable=self.instant_win_text, foreground="#555555", wraplength=card_wrap_init, justify=tk.LEFT
         )
-        self.instant_win_label.pack(anchor=tk.W, fill=tk.X, pady=(5, 0))
+        self.instant_win_label.pack(anchor=tk.W, fill=tk.X, pady=(p5, 0))
         self._dash_card_wrap_labels.append(self.instant_win_label)
 
         # Row 2, Col 0: Mobile Check-in
-        checkin_card = ttk.LabelFrame(cards_frame, text="移动端每日签到", padding=6)
-        checkin_card.grid(row=2, column=0, sticky="nsew", padx=(0, 4))
+        checkin_card = ttk.LabelFrame(cards_frame, text="移动端每日签到", padding=p6)
+        checkin_card.grid(row=2, column=0, sticky="nsew", padx=(0, p4))
         self.checkin_text = tk.StringVar(value="状态：未完成")
-        self.checkin_label = ttk.Label(checkin_card, textvariable=self.checkin_text, wraplength=340, justify=tk.LEFT)
+        self.checkin_label = ttk.Label(checkin_card, textvariable=self.checkin_text, wraplength=card_wrap_init, justify=tk.LEFT)
         self.checkin_label.pack(anchor=tk.W, fill=tk.X)
         self._dash_card_wrap_labels.append(self.checkin_label)
         self.oauth_state_text = tk.StringVar(value="OAuth：未授权")
         oauth_lbl = ttk.Label(
-            checkin_card, textvariable=self.oauth_state_text, foreground="#666666", wraplength=340, justify=tk.LEFT
+            checkin_card, textvariable=self.oauth_state_text, foreground="#666666", wraplength=card_wrap_init, justify=tk.LEFT
         )
-        oauth_lbl.pack(anchor=tk.W, fill=tk.X, pady=(5, 0))
+        oauth_lbl.pack(anchor=tk.W, fill=tk.X, pady=(p5, 0))
         self._dash_card_wrap_labels.append(oauth_lbl)
 
         # Row 2, Col 1: Mobile 10 Reads
-        read_card = ttk.LabelFrame(cards_frame, text="移动端阅读 (10次)", padding=6)
-        read_card.grid(row=2, column=1, sticky="nsew", padx=(4, 0))
+        read_card = ttk.LabelFrame(cards_frame, text="移动端阅读 (10次)", padding=p6)
+        read_card.grid(row=2, column=1, sticky="nsew", padx=(p4, 0))
         self.read_prog_text = tk.StringVar(value="0 / 10 次 (0 / 30 分)")
-        read_lbl = ttk.Label(read_card, textvariable=self.read_prog_text, wraplength=340, justify=tk.LEFT)
+        read_lbl = ttk.Label(read_card, textvariable=self.read_prog_text, wraplength=card_wrap_init, justify=tk.LEFT)
         read_lbl.pack(anchor=tk.W, fill=tk.X)
         self._dash_card_wrap_labels.append(read_lbl)
         self.read_progressbar = ttk.Progressbar(read_card, maximum=30, value=0)
-        self.read_progressbar.pack(fill=tk.X, pady=(5, 0))
+        self.read_progressbar.pack(fill=tk.X, pady=(p5, 0))
 
         # Winning prize alert banner (hidden unless Instant Win won a prize)
-        self.win_alert_frame = ttk.LabelFrame(self.dashboard_tab, text="🎉 每日抽奖中奖提醒", padding=8)
+        self.win_alert_frame = ttk.LabelFrame(self.dashboard_tab, text="🎉 每日抽奖中奖提醒", padding=p8)
         self.win_alert_msg_var = tk.StringVar(value="")
         win_lbl = ttk.Label(
             self.win_alert_frame,
             textvariable=self.win_alert_msg_var,
             foreground="#B25000",
             font=("Microsoft YaHei UI", 9, "bold"),
-            wraplength=700,
+            wraplength=self._px(700),
             justify=tk.LEFT,
         )
         win_lbl.pack(anchor=tk.W, fill=tk.X)
         self._dash_full_wrap_labels.append(win_lbl)
         win_btns = ttk.Frame(self.win_alert_frame)
-        win_btns.pack(fill=tk.X, pady=(6, 0))
+        win_btns.pack(fill=tk.X, pady=(p6, 0))
         ttk.Button(
             win_btns,
             text="打开领奖页面",
             command=self._open_instant_win_claim_page,
-        ).pack(side=tk.LEFT, padx=(0, 6))
+        ).pack(side=tk.LEFT, padx=(0, p6))
         ttk.Button(
             win_btns,
             text="已知晓，关闭提醒",
@@ -450,13 +501,13 @@ class BingRewardsApp:
         ).pack(side=tk.LEFT)
 
         # Intervention warning banner (hidden unless needed)
-        self.intervention_frame = ttk.LabelFrame(self.dashboard_tab, text="⚠ 需要人工处理", padding=8)
+        self.intervention_frame = ttk.LabelFrame(self.dashboard_tab, text="⚠ 需要人工处理", padding=p8)
         self.intervention_msg_var = tk.StringVar(value="")
         inter_lbl = ttk.Label(
             self.intervention_frame,
             textvariable=self.intervention_msg_var,
             foreground="#B00020",
-            wraplength=700,
+            wraplength=self._px(700),
             justify=tk.LEFT,
         )
         inter_lbl.pack(anchor=tk.W, fill=tk.X)
@@ -634,7 +685,7 @@ class BingRewardsApp:
         ]
         for col_id, col_label, col_width in headings:
             self.daily_tree.heading(col_id, text=col_label)
-            self.daily_tree.column(col_id, width=col_width, minwidth=48, anchor=tk.CENTER)
+            self.daily_tree.column(col_id, width=self._px(col_width), minwidth=self._px(48), anchor=tk.CENTER)
 
         tree_scroll_y = ttk.Scrollbar(table_frame, orient="vertical", command=self.daily_tree.yview)
         tree_scroll_x = ttk.Scrollbar(table_frame, orient="horizontal", command=self.daily_tree.xview)
@@ -851,9 +902,9 @@ class BingRewardsApp:
                 return
             self._settings_canvas_w = w
             canvas.itemconfigure(win_id, width=w)
-            if abs(w - self._settings_wrap_w) >= 8:
+            if abs(w - self._settings_wrap_w) >= self._px(8):
                 self._settings_wrap_w = w
-                wrap = max(240, w - 52)
+                wrap = max(self._px(240), w - self._px(52))
                 for lbl in self._settings_wrap_labels:
                     try:
                         lbl.configure(wraplength=wrap)
@@ -869,8 +920,8 @@ class BingRewardsApp:
         self.root.bind_all("<MouseWheel>", self._on_settings_mousewheel, add="+")
 
         def _add_hint(parent: tk.Widget, text: str, pady: tuple[int, int] = (0, 4)) -> ttk.Label:
-            lbl = ttk.Label(parent, text=text, foreground="#666666", wraplength=620, justify=tk.LEFT)
-            lbl.pack(anchor=tk.W, fill=tk.X, pady=pady)
+            lbl = ttk.Label(parent, text=text, foreground="#666666", wraplength=self._px(620), justify=tk.LEFT)
+            lbl.pack(anchor=tk.W, fill=tk.X, pady=(self._px(pady[0]), self._px(pady[1])))
             self._settings_wrap_labels.append(lbl)
             return lbl
 
@@ -949,7 +1000,7 @@ class BingRewardsApp:
             grid2,
             text="adaptive = 连续不加分触发冷却 / fixed_batch = 固定每批次数后冷却",
             foreground="#666666",
-            wraplength=620,
+            wraplength=self._px(620),
             justify=tk.LEFT,
         )
         cd_hint.grid(row=1, column=0, columnspan=4, sticky=tk.W, pady=(0, 4))
@@ -1085,7 +1136,7 @@ class BingRewardsApp:
         kw_lbl = ttk.Label(
             g4,
             text="自定义优先搜索词（每行一个，留空则完全使用多源热词+本地词库）:",
-            wraplength=620,
+            wraplength=self._px(620),
             justify=tk.LEFT,
         )
         kw_lbl.pack(anchor=tk.W, fill=tk.X)
@@ -1598,15 +1649,35 @@ class BingRewardsApp:
         if self.win_alert_frame.winfo_ismapped():
             self.win_alert_frame.pack_forget()
 
-    def _show_window(self) -> None:
-        self._acknowledge_win_alert("打开主窗口")
-        self.root.deiconify()
+    def _reveal_window_smoothly(self, focus: bool = True) -> None:
+        """Show window only after layout & first paint finish to avoid a DWM black frame flash."""
         if self._window_hicon is None:
             self._window_hicon = apply_tk_window_icon(self.root)
-        self.root.state("normal")
+        hidden_for_paint = False
+        try:
+            self.root.attributes("-alpha", 0.0)
+            hidden_for_paint = True
+        except tk.TclError:
+            pass
+        try:
+            self.root.deiconify()
+            self.root.state("normal")
+            self.root.update_idletasks()
+            self._sync_body_host_now()
+            self.root.update_idletasks()
+        finally:
+            if hidden_for_paint:
+                try:
+                    self.root.attributes("-alpha", 1.0)
+                except tk.TclError:
+                    pass
         self.root.lift()
-        self.root.focus_force()
-        self.root.after(0, self._sync_body_host_now)
+        if focus:
+            self.root.focus_force()
+
+    def _show_window(self) -> None:
+        self._acknowledge_win_alert("打开主窗口")
+        self._reveal_window_smoothly(focus=True)
         # Automatically refresh points when restored from system tray (including after autostart)
         self.root.after(200, self._auto_refresh_points)
 

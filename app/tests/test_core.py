@@ -2275,6 +2275,67 @@ def test_instant_win_prize_detection_and_20s_repeating_alert(tmp_path: Path, mon
         assert app._win_alert_after_id is None
     finally:
         app._exit_app()
+        import gc
+
+        del app
+        gc.collect()
+
+
+def test_windows_dpi_awareness_and_hidpi_layout_scaling(tmp_path: Path) -> None:
+    import subprocess
+    import sys
+    import src.win_tray as wt
+
+    mode1 = wt.enable_windows_dpi_awareness()
+    mode2 = wt.enable_windows_dpi_awareness()
+    assert mode1 == mode2 and len(mode1) > 0
+    if sys.platform == "win32":
+        assert mode1 in ("per_monitor_v2", "per_monitor", "system", "already_set", "legacy_system")
+
+    dpi = wt.get_window_dpi()
+    assert 96 <= dpi <= 384
+
+    # Run full BingRewardsApp HiDPI + smooth-reveal check in an isolated interpreter so
+    # DPI awareness is set cleanly before Tk initializes and Tcl 8.6 never collides across Tk roots.
+    app_dir = str(Path(__file__).resolve().parents[1])
+    probe = "\n".join(
+        [
+            "import logging, sys",
+            "from pathlib import Path",
+            f"sys.path.insert(0, {app_dir!r})",
+            "from src.config import AppConfig",
+            "from src.gui import BingRewardsApp",
+            "from src.orchestrator import RewardsOrchestrator",
+            "from src.scheduler import DailyScheduler",
+            "from src.state_store import StateStore",
+            "from src.token_store import TokenStore",
+            f"td = Path({str(tmp_path)!r})",
+            "st = StateStore(td / 'dpi.db')",
+            "tok = TokenStore(td / 'tok.bin')",
+            "app = BingRewardsApp("
+            "AppConfig(autostart_enabled=False, auto_check_update=False), "
+            "lambda gc, osn, on: RewardsOrchestrator(gc, st, tok, logging.getLogger('g_dpi'), osn, on), "
+            "lambda gc, b, tr, u: DailyScheduler(gc, st, b, tr, u, logging.getLogger('g_dpi')), "
+            "logging.getLogger('g_dpi'), start_minimized=True)",
+            "try:",
+            "    assert 96 <= app._dpi <= 384",
+            "    assert app._dpi_scale == max(1.0, app._dpi / 96.0)",
+            "    assert app._px(100) == max(1, round(100 * app._dpi_scale))",
+            "    assert app._px(0) == 0",
+            "    rh = int(app._style.lookup('Treeview', 'rowheight'))",
+            "    assert rh >= app._px(24)",
+            "    assert int(app.daily_tree.column('day', 'width')) == app._px(84)",
+            "    app.root.update_idletasks()",
+            "    assert app.dashboard_tab.winfo_reqwidth() <= app.root.minsize()[0]",
+            "    app._reveal_window_smoothly(focus=False)",
+            "    assert float(app.root.attributes('-alpha')) == 1.0",
+            "finally:",
+            "    app._exit_app()",
+        ]
+    )
+    proc = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 0, f"HiDPI probe failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+
 
 
 

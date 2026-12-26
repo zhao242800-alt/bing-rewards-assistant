@@ -287,6 +287,13 @@ pytest app/tests/test_core.py -v
 
 ## 更新日志
 
+### 2026-12-26 (v1.0.3)
+- **适配 Windows 高 DPI（Per-Monitor V2），彻底修复 1080p/高分屏笔记本字体模糊问题**：
+  - 在 [win_tray.py](app/src/win_tray.py) 新增 `enable_windows_dpi_awareness()` 与 `get_window_dpi()`，并在 [app.py](app/app.py) 入口及 `tk.Tk()` 创建前声明 `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`（兼容回退 `SetProcessDpiAwareness` / `SetProcessDPIAware`），消除 125% / 150% / 200% 系统缩放下的位图拉伸模糊；
+  - 在 [gui.py](app/src/gui.py) 统一将 `tk scaling` 对齐至当前显示器真实逻辑 DPI，配置全部标准命名字体为原生清晰 `Microsoft YaHei UI 9pt`，并按 DPI 比例自适应缩放初始窗口、最小窗口、内边距、动态换行宽度及「日志中心」`Treeview` 行高与列宽。
+- **消除程序启动与托盘还原时的瞬间黑屏闪烁**：
+  - 创建 `tk.Tk()` 后全程先隐藏（`withdraw()`），等 DPI 测算、控件构建、数据填充与窗口图标绑定全部就绪后再通过 `_reveal_window_smoothly()` 无闪烁预绘显示，首帧即完整呈现。
+
 ### 2026-12-25 (v1.0.2)
 - **新增每日免费即时抽奖任务与中奖循环提醒**：
   - 在 PC 搜索完成后自动打开官方活动入口 `https://aka.ms/win-HVA`（跳转 `rewards.bing.com/sweeps/v5/bonus`），严格仅点击 `section#instantwin` 内的免费抽奖按钮，绝不消耗账户积分；同时通过 DAPI `type=2200` 自动识别当日已抽状态；

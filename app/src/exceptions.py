@@ -35,3 +35,8 @@ class OAuthRequiredError(InterventionRequiredError):
 
     def __init__(self, message: str = "移动端签到/阅读尚未授权或授权已过期，请点击“授权移动端 OAuth”完成登录。") -> None:
         super().__init__("oauth_required", message)
+
+
+class ProxyConnectionError(RuntimeError):
+    """Raised when an account's dedicated proxy is invalid, unreachable, or fails auth (fail-closed)."""
+

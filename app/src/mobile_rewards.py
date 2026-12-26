@@ -403,11 +403,13 @@ class MobileRewardsClient:
         token_store: TokenStore,
         logger: logging.Logger,
         bypass_proxy: bool = True,
+        proxy_url: str = "",
         stop_event: threading.Event | None = None,
     ) -> None:
         self.token_store = token_store
         self.logger = logger
         self.bypass_proxy = bypass_proxy
+        self.proxy_url = str(proxy_url or "").strip()
         self.stop_event = stop_event
 
     def _request(self, method: str, url: str, **kwargs: Any) -> HttpResponse:
@@ -420,6 +422,7 @@ class MobileRewardsClient:
             json_body=json_body,
             timeout=kwargs.get("timeout", 25.0),
             bypass_proxy=self.bypass_proxy,
+            proxy_url=self.proxy_url,
             retries=kwargs.get("retries", 2),
             retry_delay=kwargs.get("retry_delay", 2.0),
             stop_event=self.stop_event,

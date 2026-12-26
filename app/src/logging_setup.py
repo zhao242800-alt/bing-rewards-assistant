@@ -301,14 +301,17 @@ def read_and_filter_log(
     *,
     level: str = "ALL",
     keyword: str = "",
+    account_filter: str = "",
     max_lines: int = 1500,
 ) -> list[tuple[str, str]]:
-    """Read tail of a log file and filter by level and keyword (preserving traceback lines)."""
+    """Read tail of a log file and filter by level, account prefix, and keyword (preserving traceback lines)."""
     if not log_path.is_file():
         return []
 
     target_level = level.upper().strip() or "ALL"
     kw_lower = keyword.strip().lower()
+    acc_tag = f"[{account_filter.strip()}]" if str(account_filter or "").strip() else ""
+    acc_tag_lower = acc_tag.lower()
     cap = max(1, int(max_lines))
 
     raw_bytes = log_path.read_bytes()
@@ -327,6 +330,9 @@ def read_and_filter_log(
             return
         if target_level != "ALL" and current_level != target_level:
             return
+        if acc_tag_lower:
+            if acc_tag_lower not in current_lines[0].lower():
+                return
         if kw_lower:
             joined = "\n".join(current_lines).lower()
             if kw_lower not in joined:

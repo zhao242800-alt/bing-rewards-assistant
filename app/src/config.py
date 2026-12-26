@@ -56,6 +56,12 @@ class AppConfig:
     schedule_catchup_delay_min: int = 3
     autostart_enabled: bool = False
 
+    # Multi-account execution
+    multi_account_mode: str = "sequential"  # "sequential" | "concurrent"
+    multi_account_max_concurrency: int = 2
+    multi_account_gap_min_minutes: int = 1
+    multi_account_gap_max_minutes: int = 3
+
     # Network & UI
     bypass_proxy: bool = True
     edge_window_mode: str = "minimized"  # "minimized" | "small_corner" | "normal"
@@ -124,6 +130,14 @@ class AppConfig:
         self.schedule_catchup_delay_min = max(1, min(60, self._safe_int(self.schedule_catchup_delay_min, 3)))
         self.schedule_window_start = self._normalize_hhmm(self.schedule_window_start, "09:00")
         self.schedule_window_end = self._normalize_hhmm(self.schedule_window_end, "11:30")
+        if self.multi_account_mode not in ("sequential", "concurrent"):
+            self.multi_account_mode = "sequential"
+        self.multi_account_max_concurrency = max(2, min(5, self._safe_int(self.multi_account_max_concurrency, 2)))
+        self.multi_account_gap_min_minutes = max(0, min(30, self._safe_int(self.multi_account_gap_min_minutes, 1)))
+        self.multi_account_gap_max_minutes = max(
+            self.multi_account_gap_min_minutes,
+            min(60, self._safe_int(self.multi_account_gap_max_minutes, 3)),
+        )
         self.exit_after_run = bool(self.exit_after_run)
         self.auto_check_update = bool(self.auto_check_update)
         self.update_mirror_url = str(self.update_mirror_url or "").strip()

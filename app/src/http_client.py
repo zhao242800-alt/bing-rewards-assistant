@@ -5,6 +5,7 @@ from __future__ import annotations
 import gzip
 import http.client
 import json
+import ssl
 import threading
 import time
 import urllib.error
@@ -12,6 +13,9 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from typing import Any
+
+from .exceptions import ProxyConnectionError
+from .proxy_utils import ParsedProxy, open_proxy_tunnel, parse_proxy_url
 
 TRANSIENT_HTTP_EXCEPTIONS = (
     TimeoutError,
@@ -52,6 +56,43 @@ class HttpResponse:
         return json.loads(self.text)
 
 
+def _build_proxy_opener(parsed_proxy: ParsedProxy) -> urllib.request.OpenerDirector:
+    """Build a fail-closed urllib opener routing strictly through parsed_proxy (HTTP/HTTPS/SOCKS5)."""
+
+    class _TunneledHTTPSConnection(http.client.HTTPSConnection):
+        def connect(self) -> None:
+            raw_sock = open_proxy_tunnel(parsed_proxy, self.host, int(self.port), timeout=self.timeout or 15.0)
+            ctx = self._context if hasattr(self, "_context") and self._context is not None else ssl.create_default_context()
+            self.sock = ctx.wrap_socket(raw_sock, server_hostname=self.host)
+
+    class _TunneledHTTPSHandler(urllib.request.HTTPSHandler):
+        def https_open(self, req: urllib.request.Request):
+            return self.do_open(_TunneledHTTPSConnection, req, context=ssl.create_default_context())
+
+    if parsed_proxy.is_socks5:
+        class _Socks5HTTPConnection(http.client.HTTPConnection):
+            def connect(self) -> None:
+                self.sock = open_proxy_tunnel(
+                    parsed_proxy, self.host, int(self.port), timeout=self.timeout or 15.0
+                )
+
+        class _Socks5HTTPHandler(urllib.request.HTTPHandler):
+            def http_open(self, req: urllib.request.Request):
+                return self.do_open(_Socks5HTTPConnection, req)
+
+        return urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            _Socks5HTTPHandler(),
+            _TunneledHTTPSHandler(),
+        )
+
+    # HTTP/HTTPS upstream proxy: plain HTTP via ProxyHandler (with auth), HTTPS via fail-closed CONNECT tunnel
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler({"http": parsed_proxy.raw_url}),
+        _TunneledHTTPSHandler(),
+    )
+
+
 def http_request(
     method: str,
     url: str,
@@ -61,11 +102,12 @@ def http_request(
     json_body: Any | None = None,
     timeout: float = 15.0,
     bypass_proxy: bool = True,
+    proxy_url: str = "",
     retries: int = 0,
     retry_delay: float = 1.5,
     stop_event: threading.Event | None = None,
 ) -> HttpResponse:
-    """Execute an HTTP request using stdlib urllib with optional proxy bypass and transient retries."""
+    """Execute an HTTP request using stdlib urllib with optional per-account proxy, proxy bypass, and retries."""
     req_headers = {"Accept-Encoding": "gzip"}
     if headers:
         req_headers.update(headers)
@@ -80,11 +122,15 @@ def http_request(
     elif isinstance(data, bytes):
         body_bytes = data
 
-    opener = (
-        urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        if bypass_proxy
-        else urllib.request.build_opener()
-    )
+    parsed_proxy = parse_proxy_url(proxy_url) if str(proxy_url or "").strip() else None
+    if parsed_proxy is not None:
+        opener = _build_proxy_opener(parsed_proxy)
+    else:
+        opener = (
+            urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            if bypass_proxy
+            else urllib.request.build_opener()
+        )
 
     max_attempts = max(0, int(retries)) + 1
     for attempt in range(max_attempts):
@@ -104,6 +150,9 @@ def http_request(
                     raw = _safe_decompress_gzip(raw)
                 text = raw.decode("utf-8", errors="replace")
                 return HttpResponse(status_code=int(resp.status), text=text, headers=resp_headers)
+        except ProxyConnectionError:
+            # Fail-closed: never silently fall back to direct when a dedicated proxy fails
+            raise
         except urllib.error.HTTPError as err:
             raw = b""
             try:

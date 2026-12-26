@@ -32,7 +32,7 @@ jobs:
         run: python -m pip install --upgrade pytest
 
       - name: Run unit tests
-        run: pytest app/tests/test_core.py -v
+        run: pytest app/tests -v
 
       - name: Build lightweight source hot-update bundle & full portable ZIP
         shell: pwsh

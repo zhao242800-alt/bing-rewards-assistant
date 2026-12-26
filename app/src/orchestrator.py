@@ -7,6 +7,7 @@ import random
 import threading
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Callable
 
 from .config import AppConfig
@@ -15,27 +16,54 @@ from .exceptions import (
     InterventionRequiredError,
     LoginRequiredError,
     OAuthRequiredError,
+    ProxyConnectionError,
     TaskCancelledError,
 )
 from .http_client import TRANSIENT_HTTP_EXCEPTIONS
 from .mobile_rewards import MobileRewardsClient
 from .paths import EDGE_PROFILE_DIR
 from .pc_search import (
+    REWARDS_INSTANT_WIN_URL,
     EdgeBrowserSession,
     PcPointsProgress,
     detect_instant_win_prize,
     read_edge_browsing_streak_status,
 )
+from .proxy_utils import ensure_proxy_ready
 from .query_provider import QueryProvider
 from .state_store import DailyState, StateStore
 from .token_store import TokenStore
+
+
+class _AccountNeedsAttentionError(Exception):
+    """Internal control-flow error used in batch mode to skip an account without blocking the queue."""
+
+    def __init__(self, reason: str, message: str) -> None:
+        super().__init__(message)
+        self.reason = reason
+        self.message = message
+
+
+class _AccountPrefixLogger(logging.LoggerAdapter):
+    """Prefixes log lines with [AccountName] when running under multi-account mode."""
+
+    def __init__(self, logger: logging.Logger, account_name: str = "") -> None:
+        super().__init__(logger, {})
+        self.account_name = str(account_name or "").strip()
+
+    def process(self, msg, kwargs):
+        if self.account_name:
+            return f"[{self.account_name}] {msg}", kwargs
+        return msg, kwargs
 
 
 @dataclass
 class TaskSnapshot:
     """Thread-safe snapshot of current task status for GUI and System Tray."""
 
-    status: str = "IDLE"  # IDLE | RUNNING | COOLDOWN | PAUSED | WAITING_USER | COMPLETED | ERROR
+    account_id: str = "default"
+    account_name: str = ""
+    status: str = "IDLE"  # IDLE | QUEUED | RUNNING | COOLDOWN | PAUSED | WAITING_USER | NEEDS_ATTENTION | COMPLETED | ERROR
     status_detail: str = "等待启动"
     total_balance: int = 0
     pc_points: int = 0
@@ -67,6 +95,8 @@ class TaskSnapshot:
     cooldown_remaining_sec: int = 0
     intervention_reason: str = ""
     intervention_message: str = ""
+    needs_attention: bool = False
+    attention_reason: str = ""
     oauth_connected: bool = False
 
 
@@ -82,15 +112,29 @@ class RewardsOrchestrator:
         on_snapshot: Callable[[TaskSnapshot], None],
         on_notify: Callable[[str, str], None],
         on_run_completed: Callable[[], None] | None = None,
+        *,
+        profile_dir: Path | None = None,
+        account_id: str = "default",
+        account_name: str = "",
+        get_proxy_url: Callable[[], str] | None = None,
+        window_slot: int = 0,
     ) -> None:
         self._get_config = get_config
         self.state_store = state_store
         self.token_store = token_store
-        self.logger = logger
+        self.profile_dir = Path(profile_dir) if profile_dir is not None else Path(EDGE_PROFILE_DIR)
+        self.account_id = str(account_id or "default")
+        self.account_name = str(account_name or "").strip()
+        self._get_proxy_url_cb = get_proxy_url
+        self.window_slot = max(0, int(window_slot))
+        self._base_logger = logger
+        self._logger_adapter = _AccountPrefixLogger(logger, self.account_name)
+        self.logger: logging.Logger = self._logger_adapter if self.account_name else logger  # type: ignore[assignment]
         self._on_snapshot = on_snapshot
         self._on_notify = on_notify
         self._on_run_completed = on_run_completed
         self._on_instant_win_prize: Callable[[str], None] | None = None
+        self._on_run_finished: Callable[[str, str], None] | None = None
 
         self._lock = threading.Lock()
         self._browser_op_lock = threading.Lock()
@@ -101,6 +145,7 @@ class RewardsOrchestrator:
         self._pause_event = threading.Event()  # set = paused
         self._intervention_event = threading.Event()  # set = user acknowledged/resolved
         self._skip_mobile_flag = False
+        self._skip_on_intervention = False
         self._browser: EdgeBrowserSession | None = None
         self._query_provider: QueryProvider | None = None
         self._edge_active_start: float | None = None
@@ -111,12 +156,50 @@ class RewardsOrchestrator:
 
         self._snapshot = self._build_initial_snapshot()
 
+    def _get_proxy_url(self) -> str:
+        if self._get_proxy_url_cb is None:
+            return ""
+        try:
+            return str(self._get_proxy_url_cb() or "").strip()
+        except Exception:
+            return ""
+
+    def set_account_name(self, name: str) -> None:
+        clean = str(name or "").strip()
+        self.account_name = clean
+        self._logger_adapter.account_name = clean
+        self.logger = self._logger_adapter if clean else self._base_logger  # type: ignore[assignment]
+        self._emit_snapshot(account_name=clean)
+
+    def set_window_slot(self, slot: int) -> None:
+        self.window_slot = max(0, int(slot))
+
+    def _create_browser(self, cfg: AppConfig) -> EdgeBrowserSession:
+        return EdgeBrowserSession(
+            cfg,
+            self.logger,
+            profile_dir=self.profile_dir,
+            proxy_url=self._get_proxy_url(),
+            window_slot=self.window_slot,
+        )
+
+    def _create_mobile_client(self, cfg: AppConfig, *, stop_event: threading.Event | None = None) -> MobileRewardsClient:
+        return MobileRewardsClient(
+            self.token_store,
+            self.logger,
+            bypass_proxy=cfg.bypass_proxy,
+            proxy_url=self._get_proxy_url(),
+            stop_event=stop_event,
+        )
+
     def _build_initial_snapshot(self) -> TaskSnapshot:
         cfg = self._get_config()
         daily = self.state_store.get_daily_state()
         target_pc = self._compute_pc_target(cfg, daily, daily.pc_max_points)
-        edge_native = read_edge_browsing_streak_status(EDGE_PROFILE_DIR, today_iso=daily.day)
+        edge_native = read_edge_browsing_streak_status(self.profile_dir, today_iso=daily.day)
         return TaskSnapshot(
+            account_id=self.account_id,
+            account_name=self.account_name,
             status="COMPLETED" if daily.completed else "IDLE",
             status_detail="今日任务已完成" if daily.completed else "就绪",
             pc_points=daily.pc_points,
@@ -169,7 +252,13 @@ class RewardsOrchestrator:
     def is_running(self) -> bool:
         return self._worker is not None and self._worker.is_alive()
 
-    def start(self) -> bool:
+    def start(
+        self,
+        *,
+        skip_on_intervention: bool = False,
+        window_slot: int | None = None,
+        on_finished: Callable[[str, str], None] | None = None,
+    ) -> bool:
         """Start the daily task workflow in a background thread."""
         with self._browser_op_lock:
             if self.is_running():
@@ -177,11 +266,16 @@ class RewardsOrchestrator:
             if self._manual_browser_busy:
                 self.logger.warning("手动登录或 OAuth 授权浏览器仍在打开，请先关闭后再开始任务。")
                 return False
+            if window_slot is not None:
+                self.window_slot = max(0, int(window_slot))
+            self._skip_on_intervention = bool(skip_on_intervention)
+            self._on_run_finished = on_finished
             self._stop_event.clear()
             self._pause_event.clear()
             self._intervention_event.clear()
             self._skip_mobile_flag = False
-            self._worker = threading.Thread(target=self._run_safe, name="RewardsWorker", daemon=True)
+            thread_name = f"RewardsWorker-{self.account_id}" if self.account_id else "RewardsWorker"
+            self._worker = threading.Thread(target=self._run_safe, name=thread_name, daemon=True)
             self._worker.start()
             return True
 
@@ -257,13 +351,14 @@ class RewardsOrchestrator:
                 self._manual_browser_busy = True
 
             cfg = self._get_config()
-            mobile_client = MobileRewardsClient(
-                self.token_store, self.logger, bypass_proxy=cfg.bypass_proxy
-            )
+            mobile_client = self._create_mobile_client(cfg)
             shared_browser = self._browser if self._snapshot.status == "WAITING_USER" else None
             own_browser = shared_browser is None
-            browser = shared_browser or EdgeBrowserSession(cfg, self.logger)
+            browser = shared_browser or self._create_browser(cfg)
             try:
+                proxy_url = self._get_proxy_url()
+                if proxy_url:
+                    ensure_proxy_ready(proxy_url)
                 code = browser.capture_mobile_oauth_code(timeout_seconds=240)
                 mobile_client.exchange_code_for_token(code)
                 self._emit_snapshot(oauth_connected=True)
@@ -286,30 +381,34 @@ class RewardsOrchestrator:
 
         threading.Thread(target=_worker, name="OAuthHelper", daemon=True).start()
 
-    def open_manual_login_browser_async(self) -> None:
-        """Launch the dedicated Edge window on cn.bing.com for first-time manual sign-in."""
+    def open_manual_login_browser_async(self, target_url: str = "https://cn.bing.com/") -> None:
+        """Launch the dedicated Edge window for manual sign-in or prize claim (respects account proxy)."""
 
         def _worker() -> None:
             with self._browser_op_lock:
                 if self.is_running():
-                    self.logger.info("任务正在运行中，请直接在当前已打开的 Edge 窗口中登录。")
+                    self.logger.info("任务正在运行中，请直接在当前已打开的 Edge 窗口中操作。")
                     return
                 if self._manual_browser_busy:
                     self.logger.info("专属 Edge 手动登录/授权窗口已打开，请直接使用当前窗口。")
                     return
                 self._manual_browser_busy = True
             cfg = self._get_config()
-            browser = EdgeBrowserSession(cfg, self.logger)
+            browser = self._create_browser(cfg)
             try:
                 page = browser.start(force_visible=True)
-                page.navigate("https://cn.bing.com/", wait_ready_timeout=25.0)
-                self.logger.info("已打开专属 Edge 窗口。完成微软账号登录后直接关闭该浏览器窗口即可保存登录态。")
+                page.navigate(target_url, wait_ready_timeout=25.0)
+                if target_url == REWARDS_INSTANT_WIN_URL:
+                    self.logger.info("已使用当前账户专属 Edge 打开每日抽奖领奖页面。")
+                else:
+                    self.logger.info("已打开专属 Edge 窗口。完成微软账号登录后直接关闭该浏览器窗口即可保存登录态。")
                 # Keep browser alive until user closes it manually
                 while browser.is_page_open() and not self._stop_event.is_set():
                     time.sleep(0.5)
-                self.logger.info("手动登录窗口已关闭，专属登录态已持久化。")
+                self.logger.info("手动浏览窗口已关闭，专属登录态已持久化。")
             except Exception as exc:
-                self.logger.error("打开手动登录窗口失败: %s", exc)
+                self.logger.error("打开专属 Edge 窗口失败: %s", exc)
+                self._on_notify("无法打开 Edge 窗口", str(exc))
             finally:
                 browser.close()
                 with self._browser_op_lock:
@@ -325,7 +424,7 @@ class RewardsOrchestrator:
                 return
             try:
                 cfg = self._get_config()
-                client = MobileRewardsClient(self.token_store, self.logger, bypass_proxy=cfg.bypass_proxy)
+                client = self._create_mobile_client(cfg)
                 if not client.has_token():
                     daily = self.state_store.get_daily_state()
                     updates: dict[str, object] = {
@@ -373,7 +472,7 @@ class RewardsOrchestrator:
                         field_updates["pc_max_points"] = prog.pc_max_points
                 if getattr(prog, "instant_win_done", False):
                     field_updates["instant_win_done"] = True
-                edge_native = read_edge_browsing_streak_status(EDGE_PROFILE_DIR, today_iso=today)
+                edge_native = read_edge_browsing_streak_status(self.profile_dir, today_iso=today)
                 official_min = int(edge_native.get("daily_usage_minutes", 0) or 0)
                 if getattr(prog, "edge_browsing_done", False) or edge_native.get("completed_today"):
                     field_updates["edge_browse_done"] = True
@@ -603,6 +702,14 @@ class RewardsOrchestrator:
             self._emit_snapshot(cooldown_remaining_sec=0)
 
     def _wait_for_user_intervention(self, err: InterventionRequiredError) -> None:
+        if self._skip_on_intervention:
+            self.logger.warning(
+                "批量/定时模式下需要人工处理 [%s]，已跳过当前账户继续后续队列: %s",
+                err.reason,
+                err.message,
+            )
+            raise _AccountNeedsAttentionError(err.reason, err.message)
+
         self.logger.warning("需要人工处理 [%s]: %s", err.reason, err.message)
         was_tracking = self._edge_active_start is not None
         if was_tracking:
@@ -667,6 +774,8 @@ class RewardsOrchestrator:
             status_detail="正在初始化今日任务...",
             intervention_reason="",
             intervention_message="",
+            needs_attention=False,
+            attention_reason="",
             pc_searches_done=daily.pc_searches_done,
             desktop_rewards_done=daily.desktop_rewards_done,
             edge_browse_seconds=daily.edge_browse_seconds,
@@ -680,7 +789,14 @@ class RewardsOrchestrator:
         self.logger.info("===== 开始执行每日任务 (%s) =====", daily.day)
 
         run_completed = False
+        outcome = "incomplete"
+        outcome_detail = ""
         try:
+            proxy_url = self._get_proxy_url()
+            if proxy_url:
+                self._emit_snapshot(status="RUNNING", status_detail="正在校验账户独立代理连通性...")
+                ensure_proxy_ready(proxy_url)
+
             # Phase 1: Mobile daily check-in & 10 article reads (also snapshots Daily Set, More Activities & PC status)
             daily_set_cards = []
             more_activity_cards = []
@@ -717,12 +833,7 @@ class RewardsOrchestrator:
                 or (cfg.enable_more_activities and daily.more_act_total > 0 and daily.more_act_done < daily.more_act_total)
             ):
                 try:
-                    sync_client = MobileRewardsClient(
-                        self.token_store,
-                        self.logger,
-                        bypass_proxy=cfg.bypass_proxy,
-                        stop_event=self._stop_event,
-                    )
+                    sync_client = self._create_mobile_client(cfg, stop_event=self._stop_event)
                     fresh = sync_client.get_progress()
                     self._sync_card_progress(daily, fresh)
                 except Exception:
@@ -775,12 +886,50 @@ class RewardsOrchestrator:
                     f"移动端阅读 {daily.mobile_read_points}/{daily.mobile_read_max_points}分"
                 )
                 self.logger.info("今日任务全部完成！%s", summary)
-                self._emit_snapshot(status="COMPLETED", status_detail="今日任务已完成")
-                self._on_notify("必应积分任务完成", summary)
+                self._emit_snapshot(
+                    status="COMPLETED",
+                    status_detail="今日任务已完成",
+                    needs_attention=False,
+                    attention_reason="",
+                )
+                title = f"必应积分任务完成 ({self.account_name})" if self.account_name else "必应积分任务完成"
+                self._on_notify(title, summary)
                 run_completed = True
+                outcome = "completed"
+                outcome_detail = summary
             else:
                 self._emit_snapshot(status="IDLE", status_detail="本轮执行结束")
+                outcome = "incomplete"
+                outcome_detail = "本轮执行结束"
+        except _AccountNeedsAttentionError as att:
+            outcome = "needs_attention"
+            outcome_detail = att.message
+            self._emit_snapshot(
+                status="NEEDS_ATTENTION",
+                status_detail=f"需人工处理：{att.message}",
+                cooldown_remaining_sec=0,
+                intervention_reason=att.reason,
+                intervention_message=att.message,
+                needs_attention=True,
+                attention_reason=att.message,
+            )
+        except ProxyConnectionError as pexc:
+            self.logger.error("%s", pexc)
+            outcome = "needs_attention" if self._skip_on_intervention else "error"
+            outcome_detail = str(pexc)
+            self._emit_snapshot(
+                status="NEEDS_ATTENTION" if self._skip_on_intervention else "ERROR",
+                status_detail=f"代理异常：{pexc}",
+                cooldown_remaining_sec=0,
+                needs_attention=True,
+                attention_reason=str(pexc),
+            )
+            if not self._skip_on_intervention:
+                title = f"代理异常 ({self.account_name})" if self.account_name else "代理异常"
+                self._on_notify(title, str(pexc))
         except TaskCancelledError:
+            outcome = "cancelled"
+            outcome_detail = "已停止"
             self.logger.info("任务已被用户安全停止。")
             self._emit_snapshot(
                 status="IDLE",
@@ -791,6 +940,8 @@ class RewardsOrchestrator:
             )
         except Exception as exc:
             if self._stop_event.is_set():
+                outcome = "cancelled"
+                outcome_detail = "已停止"
                 self.logger.info("任务已被用户安全停止。")
                 self._emit_snapshot(
                     status="IDLE",
@@ -800,15 +951,31 @@ class RewardsOrchestrator:
                     intervention_message="",
                 )
             else:
+                outcome = "error"
+                outcome_detail = str(exc)
                 self.logger.exception("任务执行发生未预期异常: %s", exc)
-                self._emit_snapshot(status="ERROR", status_detail=f"异常: {exc}")
-                self._on_notify("必应积分助手异常", str(exc))
+                self._emit_snapshot(
+                    status="ERROR",
+                    status_detail=f"异常: {exc}",
+                    needs_attention=True,
+                    attention_reason=str(exc),
+                )
+                if not self._skip_on_intervention:
+                    title = f"必应积分助手异常 ({self.account_name})" if self.account_name else "必应积分助手异常"
+                    self._on_notify(title, str(exc))
         finally:
             self._accrue_edge_browse_time(cfg, daily, force_save=True, pause_clock=True)
             self._active_daily = None
             if self._browser is not None:
                 self._browser.close()
                 self._browser = None
+            finished_cb = self._on_run_finished
+            self._on_run_finished = None
+            if finished_cb is not None:
+                try:
+                    finished_cb(outcome, outcome_detail)
+                except Exception:
+                    pass
             if run_completed and not self._stop_event.is_set() and self._on_run_completed is not None:
                 try:
                     self._on_run_completed()
@@ -852,12 +1019,7 @@ class RewardsOrchestrator:
         )
 
     def _run_mobile_phase(self, cfg: AppConfig, daily: DailyState):
-        client = MobileRewardsClient(
-            self.token_store,
-            self.logger,
-            bypass_proxy=cfg.bypass_proxy,
-            stop_event=self._stop_event,
-        )
+        client = self._create_mobile_client(cfg, stop_event=self._stop_event)
 
         # If only daily_set/more_activities is enabled and OAuth isn't set up, don't block on OAuth
         need_oauth = cfg.enable_mobile_checkin or cfg.enable_mobile_read
@@ -1211,7 +1373,7 @@ class RewardsOrchestrator:
         instant_win_already_done = (not cfg.enable_instant_win) or daily.instant_win_done
 
         if cfg.enable_edge_browse_30min and not daily.edge_browse_done:
-            if read_edge_browsing_streak_status(EDGE_PROFILE_DIR, today_iso=daily.day).get("completed_today"):
+            if read_edge_browsing_streak_status(self.profile_dir, today_iso=daily.day).get("completed_today"):
                 daily.edge_browse_done = True
                 self.state_store.update_daily_fields(daily.day, edge_browse_done=True)
                 self._emit_snapshot(edge_browse_done=True)
@@ -1257,7 +1419,7 @@ class RewardsOrchestrator:
                 )
             return
 
-        self._browser = EdgeBrowserSession(cfg, self.logger)
+        self._browser = self._create_browser(cfg)
         while True:
             self._check_control()
             try:
@@ -1352,7 +1514,7 @@ class RewardsOrchestrator:
         self._accrue_edge_browse_time(cfg, daily, force_save=True)
         target_sec = max(60, cfg.edge_browse_target_minutes * 60)
 
-        profile_dir = getattr(self._browser, "profile_dir", EDGE_PROFILE_DIR)
+        profile_dir = getattr(self._browser, "profile_dir", self.profile_dir)
         if read_edge_browsing_streak_status(profile_dir, today_iso=daily.day).get("completed_today"):
             daily.edge_browse_done = True
             self.state_store.update_daily_fields(daily.day, edge_browse_done=True)
@@ -1528,12 +1690,7 @@ class RewardsOrchestrator:
         if self.token_store.is_valid_stored():
             try:
                 self._interruptible_sleep(2.0)
-                client = MobileRewardsClient(
-                    self.token_store,
-                    self.logger,
-                    bypass_proxy=cfg.bypass_proxy,
-                    stop_event=self._stop_event,
-                )
+                client = self._create_mobile_client(cfg, stop_event=self._stop_event)
                 prog = client.get_progress()
                 self._sync_card_progress(daily, prog)
                 more_msg = (
@@ -1554,7 +1711,7 @@ class RewardsOrchestrator:
 
     def _run_pc_phase(self, cfg: AppConfig, daily: DailyState) -> None:
         if self._browser is None:
-            self._browser = EdgeBrowserSession(cfg, self.logger)
+            self._browser = self._create_browser(cfg)
             while True:
                 self._check_control()
                 try:
@@ -1809,12 +1966,7 @@ class RewardsOrchestrator:
         # Prefer DAPI /dapi/me when OAuth token is available (fast, exact CN PC progress)
         if self.token_store.is_valid_stored():
             try:
-                client = MobileRewardsClient(
-                    self.token_store,
-                    self.logger,
-                    bypass_proxy=cfg.bypass_proxy,
-                    stop_event=self._stop_event,
-                )
+                client = self._create_mobile_client(cfg, stop_event=self._stop_event)
                 prog = client.get_progress()
                 if daily is not None:
                     self._sync_card_progress(daily, prog)

@@ -160,19 +160,16 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     try:
+        from src.account_store import AccountStore
         from src.config import load_config
         from src.gui import BingRewardsApp
         from src.logging_setup import setup_logging
-        from src.orchestrator import RewardsOrchestrator
+        from src.multi_manager import MultiAccountManager
         from src.paths import ensure_directories
-        from src.scheduler import DailyScheduler
-        from src.state_store import StateStore
-        from src.token_store import TokenStore
+        from src.scheduler import MultiAccountScheduler
 
         ensure_directories()
         config = load_config()
-        state_store = StateStore()
-        token_store = TokenStore()
 
         ui_ref: list[BingRewardsApp] = []
 
@@ -185,10 +182,12 @@ def main(argv: list[str] | None = None) -> int:
             max_total_mb=config.log_max_total_mb,
             force_session_diag=args.diag,
         )
+        account_store = AccountStore(logger=logger)
         import platform
 
+        acc_list = account_store.list_accounts()
         logger.debug(
-            "启动诊断快照 | OS=%s | Python=%s (%s) | mode=%s | edge=%s | window_mode=%s | bypass_proxy=%s | autostart=%s | schedule=%s(%s-%s) | oauth_token=%s",
+            "启动诊断快照 | OS=%s | Python=%s (%s) | mode=%s | edge=%s | window_mode=%s | bypass_proxy=%s | autostart=%s | schedule=%s(%s-%s) | accounts=%d (multi_mode=%s, max_conc=%d, migrated=%s)",
             platform.platform(),
             sys.version.split()[0],
             sys.executable,
@@ -200,25 +199,29 @@ def main(argv: list[str] | None = None) -> int:
             config.schedule_enabled,
             config.schedule_window_start,
             config.schedule_window_end,
-            token_store.is_valid_stored(),
+            len(acc_list),
+            config.multi_account_mode,
+            config.multi_account_max_concurrency,
+            account_store.migrated_from_legacy,
         )
         _append_trace("[INIT] modules and logger initialized, launching GUI")
 
         app = BingRewardsApp(
             config=config,
-            orchestrator_factory=lambda get_cfg, on_snap, on_notify: RewardsOrchestrator(
-                get_config=get_cfg,
-                state_store=state_store,
-                token_store=token_store,
+            multi_manager_factory=lambda get_cfg, on_snap, on_acc_chg, on_notify, on_win, on_all_done: MultiAccountManager(
+                account_store=account_store,
+                get_global_config=get_cfg,
                 logger=logger,
-                on_snapshot=on_snap,
+                on_account_snapshot=on_snap,
+                on_accounts_changed=on_acc_chg,
                 on_notify=on_notify,
+                on_instant_win_prize=on_win,
+                on_all_enabled_done=on_all_done,
             ),
-            scheduler_factory=lambda get_cfg, is_busy, trigger, on_sched: DailyScheduler(
+            multi_scheduler_factory=lambda get_cfg, list_targets, trigger_acc, on_sched: MultiAccountScheduler(
                 get_config=get_cfg,
-                state_store=state_store,
-                is_busy=is_busy,
-                trigger_run=trigger,
+                list_targets=list_targets,
+                trigger_account=trigger_acc,
                 on_schedule_update=on_sched,
                 logger=logger,
             ),
@@ -226,7 +229,7 @@ def main(argv: list[str] | None = None) -> int:
             start_minimized=args.minimized,
         )
         ui_ref.append(app)
-        logger.info("Bing Rewards 自动化助手启动完成。")
+        logger.info("Bing Rewards 自动化助手启动完成（当前共 %d 个账户）。", len(acc_list))
         _append_trace("[READY] entering mainloop")
         app.run()
         return 0

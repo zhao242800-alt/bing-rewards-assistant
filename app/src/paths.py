@@ -10,6 +10,8 @@ APP_DIR = Path(__file__).resolve().parent.parent
 PROJECT_ROOT = APP_DIR.parent
 DATA_DIR = PROJECT_ROOT / "data"
 EDGE_PROFILE_DIR = DATA_DIR / "edge_profile"
+ACCOUNTS_DIR = DATA_DIR / "accounts"
+ACCOUNTS_CONFIG_PATH = DATA_DIR / "accounts.json"
 UPDATES_DIR = DATA_DIR / "updates"
 LOG_DIR = PROJECT_ROOT / "logs"
 
@@ -25,7 +27,7 @@ APPLY_UPDATE_SCRIPT = APP_DIR / "apply_update.py"
 def ensure_directories() -> None:
     """Ensure runtime directories exist."""
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    EDGE_PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+    ACCOUNTS_DIR.mkdir(parents=True, exist_ok=True)
     LOG_DIR.mkdir(parents=True, exist_ok=True)
 
 

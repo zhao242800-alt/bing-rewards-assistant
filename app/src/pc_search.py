@@ -35,6 +35,7 @@ from .mobile_rewards import (
     extract_oauth_error_from_url,
 )
 from .paths import EDGE_PROFILE_DIR, ensure_directories
+from .proxy_utils import LocalProxyRelay, ensure_proxy_ready, mask_proxy_url
 
 BING_CN_URL = "https://cn.bing.com/"
 REWARDS_USERINFO_URL = "https://rewards.bing.com/api/getuserinfo?type=1"
@@ -544,13 +545,16 @@ def build_edge_launch_args(
     bypass_proxy: bool = True,
     window_mode: str = "minimized",
     allow_edge_metrics: bool = False,
+    proxy_server: str = "",
+    window_slot: int = 0,
 ) -> list[str]:
     """Build Chromium/Edge flags for lock-screen stability, low disk cache, and non-intrusive window."""
     if window_mode == "small_corner":
         w, h = 480, 360
         _l, _t, right, bottom = _get_work_area()
-        pos_x = max(0, right - w - 16)
-        pos_y = max(0, bottom - h - 16)
+        slot = max(0, int(window_slot)) % 5
+        pos_x = max(0, right - w - 16 - slot * 46)
+        pos_y = max(0, bottom - h - 16 - slot * 36)
         size_args = [f"--window-size={w},{h}", f"--window-position={pos_x},{pos_y}"]
     elif window_mode == "minimized":
         size_args = [
@@ -590,7 +594,11 @@ def build_edge_launch_args(
     ])
     if window_mode == "minimized":
         args.append("--mute-audio")
-    if bypass_proxy:
+    clean_proxy = str(proxy_server or "").strip()
+    if clean_proxy:
+        args.append(f"--proxy-server={clean_proxy}")
+        args.append("--proxy-bypass-list=127.0.0.1;localhost")
+    elif bypass_proxy:
         args.append("--no-proxy-server")
     return args
 
@@ -669,12 +677,17 @@ class EdgeBrowserSession:
         config: AppConfig,
         logger: logging.Logger,
         profile_dir: Path = EDGE_PROFILE_DIR,
+        proxy_url: str = "",
+        window_slot: int = 0,
     ) -> None:
         self.config = config
         self.logger = logger
         self.profile_dir = profile_dir
+        self.proxy_url = str(proxy_url or "").strip()
+        self.window_slot = max(0, int(window_slot))
         self._proc: subprocess.Popen[bytes] | None = None
         self._debug_port: int = 0
+        self._proxy_relay: LocalProxyRelay | None = None
         self._page: CDPPageClient | None = None
         self._minimized_enforced: bool = False
         self._watchdog_stop = threading.Event()
@@ -803,6 +816,18 @@ class EdgeBrowserSession:
                 "已启用「每日 Edge 浏览 %d 分钟」，本次自动以右下角小窗 (small_corner) 并开启 Edge 统计运行，以确保微软正常累计时长。",
                 self.config.edge_browse_target_minutes,
             )
+        edge_proxy_server = ""
+        if self.proxy_url:
+            parsed_proxy = ensure_proxy_ready(self.proxy_url)
+            if parsed_proxy is not None:
+                if parsed_proxy.needs_local_relay:
+                    if self._proxy_relay is not None:
+                        self._proxy_relay.stop()
+                    self._proxy_relay = LocalProxyRelay(parsed_proxy, self.logger)
+                    edge_proxy_server = self._proxy_relay.start()
+                else:
+                    edge_proxy_server = parsed_proxy.edge_direct_arg
+
         _prepare_profile_preferences(self.profile_dir)
         self._debug_port = _find_free_local_port()
         cmd = [
@@ -813,15 +838,18 @@ class EdgeBrowserSession:
                 bypass_proxy=self.config.bypass_proxy,
                 window_mode=mode,
                 allow_edge_metrics=allow_metrics,
+                proxy_server=edge_proxy_server,
+                window_slot=self.window_slot,
             ),
             "about:blank",
         ]
+        proxy_desc = mask_proxy_url(self.proxy_url) if self.proxy_url else ("直连" if self.config.bypass_proxy else "系统代理")
         self.logger.info(
-            "启动独立 Edge 窗口 (原生CDP 端口=%d, 模式=%s, Edge统计=%s, 直连=%s): %s",
+            "启动独立 Edge 窗口 (原生CDP 端口=%d, 模式=%s, Edge统计=%s, 网络=%s): %s",
             self._debug_port,
             mode,
             "开启" if allow_metrics else "关闭",
-            self.config.bypass_proxy,
+            proxy_desc,
             edge_path,
         )
 
@@ -858,6 +886,12 @@ class EdgeBrowserSession:
                 self._stop_minimized_watchdog()
                 self._proc = None
                 self._debug_port = 0
+                if self._proxy_relay is not None:
+                    try:
+                        self._proxy_relay.stop()
+                    except Exception:
+                        pass
+                    self._proxy_relay = None
                 raise RuntimeError(
                     "专属 Edge 进程启动后立即退出（可能同一专属 Profile 已被另一个窗口占用）。"
                 )
@@ -977,14 +1011,15 @@ class EdgeBrowserSession:
             elif mode == "small_corner":
                 w, h = 480, 360
                 _l, _t, right, bottom = _get_work_area()
+                slot = self.window_slot % 5
                 self._page.send(
                     "Browser.setWindowBounds",
                     {
                         "windowId": win_id,
                         "bounds": {
                             "windowState": "normal",
-                            "left": max(0, right - w - 16),
-                            "top": max(0, bottom - h - 16),
+                            "left": max(0, right - w - 16 - slot * 46),
+                            "top": max(0, bottom - h - 16 - slot * 36),
                             "width": w,
                             "height": h,
                         },
@@ -1107,6 +1142,12 @@ class EdgeBrowserSession:
             self._proc = None
 
         self._debug_port = 0
+        if self._proxy_relay is not None:
+            try:
+                self._proxy_relay.stop()
+            except Exception:
+                pass
+            self._proxy_relay = None
         # Give OS a brief moment to release file handles, then prune pure cache/metrics folders
         time.sleep(0.3)
         freed = prune_edge_profile_cache(

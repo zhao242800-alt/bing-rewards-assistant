@@ -20,6 +20,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Python 3.13
         uses: actions/setup-python@v5
@@ -43,6 +45,9 @@ jobs:
           $ver = $tag.TrimStart("v", "V")
           python app/make_release_bundle.py --version $ver --out-dir dist --portable
           "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          $tagNotes = (git tag -l --format="%(contents)" $tag | Out-String).Trim()
+          $content = if ($tagNotes) { $tagNotes + "`n" } else { "" }
+          [System.IO.File]::WriteAllText((Join-Path $PWD "dist/release_notes.md"), $content, (New-Object System.Text.UTF8Encoding($false)))
           Get-ChildItem dist | Format-Table Name, Length -AutoSize
 
       - name: Publish GitHub Release
@@ -50,6 +55,7 @@ jobs:
         with:
           tag_name: ${{ env.RELEASE_TAG }}
           name: Bing Rewards Assistant ${{ env.RELEASE_TAG }}
+          body_path: dist/release_notes.md
           generate_release_notes: true
           files: |
             dist/bing-rewards-src-*.zip

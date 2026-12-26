@@ -6,6 +6,7 @@ import base64
 from datetime import datetime
 import json
 import logging
+import os
 from pathlib import Path
 import socket
 import socketserver
@@ -625,7 +626,7 @@ def test_log_account_filter_and_multi_account_gui_smoke(tmp_path: Path) -> None:
             "    win_msg = app.win_alert_msg_var.get()",
             "    app._refresh_daily_records_table()",
             "    daily_cols = list(app.daily_tree['columns'])",
-            "    print(json.dumps({'tabs': tabs, 'rows': len(acc_rows), 'masked_proxy': acc_rows[1][5], 'edge_txt_acc2': edge_txt_acc2, 'win_msg': win_msg, 'daily_cols': daily_cols}, ensure_ascii=False))",
+            "    print(json.dumps({'tabs': tabs, 'rows': len(acc_rows), 'masked_proxy': acc_rows[1][5], 'edge_txt_acc2': edge_txt_acc2, 'win_msg': win_msg, 'daily_cols': daily_cols}, ensure_ascii=True))",
             "finally:",
             "    app._exit_app()",
         ]
@@ -634,9 +635,11 @@ def test_log_account_filter_and_multi_account_gui_smoke(tmp_path: Path) -> None:
         [sys.executable, "-c", probe],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        env={**os.environ, "PYTHONUTF8": "1"},
         timeout=30,
-        check=True,
     )
+    assert proc.returncode == 0, f"GUI smoke probe failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     info = json.loads(proc.stdout.strip().splitlines()[-1])
     assert info["tabs"] == ["主控台", "账户管理", "日志中心", "参数设置"]
     assert info["rows"] == 2

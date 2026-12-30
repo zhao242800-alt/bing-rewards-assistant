@@ -1619,11 +1619,13 @@ def test_vbs_launcher_layout_and_exit_after_run_config_and_callback(tmp_path: Pa
     assert "wscript.exe" in cmd.lower() and "启动助手.vbs" in cmd
 
     # 2. exit_after_run & update config defaults & roundtrip
+    from src.version import DEFAULT_UPDATE_MIRROR_URL
+
     cfg_path = tmp_path / "config.json"
     cfg = AppConfig()
     assert cfg.exit_after_run is False
     assert cfg.auto_check_update is True
-    assert cfg.update_mirror_url == ""
+    assert cfg.update_mirror_url == DEFAULT_UPDATE_MIRROR_URL
     cfg.exit_after_run = True
     cfg.auto_check_update = False
     cfg.update_mirror_url = "https://gh-proxy.com/"
@@ -2309,6 +2311,7 @@ def test_windows_dpi_awareness_and_hidpi_layout_scaling(tmp_path: Path) -> None:
             "from src.scheduler import DailyScheduler",
             "from src.state_store import StateStore",
             "from src.token_store import TokenStore",
+            "from src.win_tray import has_tk_window_layered_style",
             f"td = Path({str(tmp_path)!r})",
             "st = StateStore(td / 'dpi.db')",
             "tok = TokenStore(td / 'tok.bin')",
@@ -2329,6 +2332,7 @@ def test_windows_dpi_awareness_and_hidpi_layout_scaling(tmp_path: Path) -> None:
             "    assert app.dashboard_tab.winfo_reqwidth() <= app.root.minsize()[0]",
             "    app._reveal_window_smoothly(focus=False)",
             "    assert float(app.root.attributes('-alpha')) == 1.0",
+            "    assert not has_tk_window_layered_style(app.root)",
             "finally:",
             "    app._exit_app()",
         ]

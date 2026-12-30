@@ -17,7 +17,7 @@ from typing import Callable
 import zipfile
 
 from .paths import APPLY_UPDATE_SCRIPT, UPDATES_DIR
-from .version import APP_VERSION, GITHUB_REPO, SOURCE_BUNDLE_PREFIX
+from .version import APP_VERSION, DEFAULT_UPDATE_MIRROR_URL, GITHUB_REPO, SOURCE_BUNDLE_PREFIX
 
 MAX_DOWNLOAD_BYTES = 10 * 1024 * 1024  # 10 MB safety cap (source bundles are ~80 KB)
 MAX_EXTRACTED_BYTES = 20 * 1024 * 1024
@@ -99,9 +99,17 @@ def _classify_mirror_or_proxy(raw: str) -> tuple[str, str]:
 
 def _build_url_candidates(url: str, mirror_prefix: str) -> list[str]:
     candidates: list[str] = []
-    if mirror_prefix and url.startswith("https://github.com/"):
-        candidates.append(f"{mirror_prefix}/{url}")
-    candidates.append(url)
+    if url.startswith("https://github.com/"):
+        if mirror_prefix:
+            candidates.append(f"{mirror_prefix}/{url}")
+            candidates.append(url)
+        else:
+            candidates.append(url)
+            default_prefix = DEFAULT_UPDATE_MIRROR_URL.rstrip("/")
+            if default_prefix:
+                candidates.append(f"{default_prefix}/{url}")
+    else:
+        candidates.append(url)
     return candidates
 
 
@@ -123,15 +131,19 @@ def _http_open_with_fallback(
     proxy_configs.append({})    # Direct connection fallback
 
     last_exc: Exception | None = None
-    for target_url in urls:
+    for idx, target_url in enumerate(urls):
+        is_last_url = idx == len(urls) - 1
         for pcfg in proxy_configs:
             handler = urllib.request.ProxyHandler() if pcfg is None else urllib.request.ProxyHandler(pcfg)
             opener = urllib.request.build_opener(handler)
             req = urllib.request.Request(target_url, headers=headers, method="GET")
             try:
                 return opener.open(req, timeout=timeout)
-            except urllib.error.HTTPError:
-                raise
+            except urllib.error.HTTPError as exc:
+                last_exc = exc
+                if is_last_url:
+                    raise
+                break
             except Exception as exc:
                 last_exc = exc
                 continue

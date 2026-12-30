@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import csv
+from dataclasses import replace
 from datetime import datetime
 import logging
 import os
 from pathlib import Path
 import queue
+import re
 import threading
 import time
 import tkinter as tk
@@ -18,6 +20,7 @@ import webbrowser
 from .account_store import TASK_OVERRIDE_FIELDS, TASK_OVERRIDE_LABELS
 from .autostart import is_autostart_enabled, migrate_legacy_autostart, set_autostart
 from .config import AppConfig, save_config
+from .fast_table import FastRecordTable
 from .logging_setup import apply_log_size_limit, export_log_lines, list_log_files, read_and_filter_log
 from .multi_manager import MultiAccountManager
 from .orchestrator import RewardsOrchestrator, TaskSnapshot
@@ -32,19 +35,54 @@ from .updater import (
     download_and_stage_update,
     trigger_launcher_apply_update,
 )
-from .version import APP_VERSION
+from .version import APP_VERSION, GITHUB_RELEASES_URL, GITHUB_REPO_URL
 from .win_tray import (
     WindowsTrayIcon,
+    apply_tk_window_backdrop_brush,
     apply_tk_window_icon,
     destroy_hicon,
     enable_windows_dpi_awareness,
     get_window_dpi,
     is_primary_mouse_button_down,
+    set_tk_window_cloaked,
 )
 
 MAX_LOG_LINES_IN_UI = 400
 MAX_LOG_LINES_IN_CENTER = 1000
 WIN_ALERT_INTERVAL_MS = 20_000
+SETTINGS_AUTOSAVE_DEBOUNCE_MS = 450
+_HHMM_RE = re.compile(r"^(\d{1,2}):(\d{2})$")
+
+_COOLDOWN_MODE_OPTIONS: tuple[tuple[str, str], ...] = (
+    ("adaptive", "自适应（连续不加分触发）"),
+    ("fixed_batch", "固定批次（按每批次数冷却）"),
+)
+_COOLDOWN_MODE_TO_LABEL = dict(_COOLDOWN_MODE_OPTIONS)
+_COOLDOWN_MODE_FROM_LABEL = {label: key for key, label in _COOLDOWN_MODE_OPTIONS}
+
+_MULTI_MODE_OPTIONS: tuple[tuple[str, str], ...] = (
+    ("sequential", "顺序轮流"),
+    ("concurrent", "同时并发"),
+)
+_MULTI_MODE_TO_LABEL = dict(_MULTI_MODE_OPTIONS)
+_MULTI_MODE_FROM_LABEL = {label: key for key, label in _MULTI_MODE_OPTIONS}
+
+_EDGE_WINDOW_MODE_OPTIONS: tuple[tuple[str, str], ...] = (
+    ("minimized", "最小化后台"),
+    ("small_corner", "右下角小窗"),
+    ("normal", "正常大窗"),
+)
+_EDGE_WINDOW_MODE_TO_LABEL = dict(_EDGE_WINDOW_MODE_OPTIONS)
+_EDGE_WINDOW_MODE_FROM_LABEL = {label: key for key, label in _EDGE_WINDOW_MODE_OPTIONS}
+
+_LOG_LEVEL_OPTIONS: tuple[tuple[str, str], ...] = (
+    ("ALL", "全部"),
+    ("INFO", "信息"),
+    ("WARNING", "警告"),
+    ("ERROR", "错误"),
+)
+_LOG_LEVEL_TO_LABEL = dict(_LOG_LEVEL_OPTIONS)
+_LOG_LEVEL_FROM_LABEL = {label: key for key, label in _LOG_LEVEL_OPTIONS}
 
 
 class BingRewardsApp:
@@ -98,6 +136,13 @@ class BingRewardsApp:
         self._resize_after_id: str | None = None
         self._pending_root_size: tuple[int, int] = (860, 640)
         self._applied_root_size: tuple[int, int] = (0, 0)
+        self._root_was_unmapped: bool = False
+        self._revealing_window: bool = False
+        self._backdrop_brush_applied: bool = False
+        self._loading_settings: bool = False
+        self._settings_save_after_id: str | None = None
+        self._settings_instant_vars: list[tk.Variable] = []
+        self._settings_debounced_vars: list[tk.Variable] = []
         self._settings_canvas_w: int = 0
         self._settings_wrap_w: int = 0
         self._settings_inner_size: tuple[int, int] = (0, 0)
@@ -152,6 +197,7 @@ class BingRewardsApp:
             self.root.configure(background=root_bg)
         except tk.TclError:
             pass
+        self._backdrop_brush_applied = apply_tk_window_backdrop_brush(self.root)
 
         if multi_manager_factory is not None and multi_scheduler_factory is not None:
             self.multi_manager = multi_manager_factory(
@@ -346,6 +392,7 @@ class BingRewardsApp:
         except tk.TclError:
             linespace = self._px(18)
         tv_rowheight = max(linespace + self._px(6), self._px(24))
+        self._tv_rowheight = tv_rowheight
         self._style.configure("Treeview", font=default_font, rowheight=tv_rowheight)
         self._style.configure("Treeview.Heading", font=default_font)
         self._style.configure("TNotebook.Tab", font=default_font)
@@ -357,6 +404,8 @@ class BingRewardsApp:
         self._body_host.place(x=0, y=0, width=self._pending_root_size[0], height=self._pending_root_size[1])
         self._applied_root_size = self._pending_root_size
         self.root.bind("<Configure>", self._on_root_configure, add="+")
+        self.root.bind("<Unmap>", self._on_root_unmap, add="+")
+        self.root.bind("<Map>", self._on_root_map, add="+")
         self.root.bind("<FocusIn>", self._on_user_entered_app, add="+")
         self.root.bind("<Button-1>", self._on_user_entered_app, add="+")
         self.root.bind("<Key>", self._on_user_entered_app, add="+")
@@ -381,11 +430,38 @@ class BingRewardsApp:
         self._build_settings_tab()
         self.dashboard_tab.bind("<Configure>", self._on_dashboard_configure, add="+")
 
+    def _on_root_unmap(self, event: tk.Event) -> None:
+        if event.widget is self.root:
+            self._root_was_unmapped = True
+
+    def _on_root_map(self, event: tk.Event) -> None:
+        if event.widget is not self.root or self._exiting:
+            return
+        if not self._backdrop_brush_applied:
+            self._backdrop_brush_applied = apply_tk_window_backdrop_brush(self.root)
+        if self._root_was_unmapped:
+            self._root_was_unmapped = False
+            # Snap inner host immediately on taskbar restore so DWM never paints an empty gap
+            self._sync_body_host_now()
+            try:
+                self.root.update_idletasks()
+            except tk.TclError:
+                pass
+
     def _on_root_configure(self, event: tk.Event) -> None:
         if event.widget is not self.root:
             return
         w, h = int(event.width), int(event.height)
         if w < 200 or h < 200:
+            return
+        if self._root_was_unmapped:
+            self._root_was_unmapped = False
+            self._pending_root_size = (w, h)
+            self._applied_root_size = (w, h)
+            try:
+                self._body_host.place_configure(width=w, height=h)
+            except tk.TclError:
+                pass
             return
         if (w, h) == self._pending_root_size:
             return
@@ -813,11 +889,15 @@ class BingRewardsApp:
         self._log_center_lines: list[tuple[str, str]] = []
         sub_nb = ttk.Notebook(self.log_center_tab)
         sub_nb.pack(fill=tk.BOTH, expand=True)
+        self._log_center_sub_nb = sub_nb
 
         run_log_tab = ttk.Frame(sub_nb, padding=8)
         daily_rec_tab = ttk.Frame(sub_nb, padding=8)
+        self._run_log_subtab = run_log_tab
+        self._daily_rec_subtab = daily_rec_tab
         sub_nb.add(run_log_tab, text=" 运行日志 ")
         sub_nb.add(daily_rec_tab, text=" 每日记录 (近30天) ")
+        sub_nb.bind("<<NotebookTabChanged>>", self._on_log_center_subtab_changed)
 
         # --- Sub-tab 1: Run Logs ---
         bar1 = ttk.Frame(run_log_tab)
@@ -832,11 +912,11 @@ class BingRewardsApp:
         self.log_file_combo.bind("<<ComboboxSelected>>", lambda _e: self._reload_log_center_view())
 
         ttk.Label(bar1, text="级别:").pack(side=tk.LEFT)
-        self.var_log_level = tk.StringVar(value="ALL")
+        self.var_log_level = tk.StringVar(value=_LOG_LEVEL_TO_LABEL["ALL"])
         level_combo = ttk.Combobox(
             bar1,
             textvariable=self.var_log_level,
-            values=["ALL", "INFO", "WARNING", "ERROR"],
+            values=[label for _k, label in _LOG_LEVEL_OPTIONS],
             state="readonly",
             width=8,
         )
@@ -919,11 +999,7 @@ class BingRewardsApp:
 
         table_frame = ttk.Frame(daily_rec_tab)
         table_frame.pack(fill=tk.BOTH, expand=True)
-        table_frame.rowconfigure(0, weight=1)
-        table_frame.columnconfigure(0, weight=1)
 
-        cols = ("day", "account", "status", "pc", "searches", "daily_set", "desktop", "edge_30m", "instant_win", "checkin", "read", "updated")
-        self.daily_tree = ttk.Treeview(table_frame, columns=cols, show="headings", height=16)
         headings = [
             ("day", "日期", 84),
             ("account", "账户", 86),
@@ -938,26 +1014,46 @@ class BingRewardsApp:
             ("read", "移动阅读", 98),
             ("updated", "最后更新", 116),
         ]
-        for col_id, col_label, col_width in headings:
-            self.daily_tree.heading(col_id, text=col_label)
-            self.daily_tree.column(col_id, width=self._px(col_width), minwidth=self._px(48), anchor=tk.CENTER)
-
-        tree_scroll_y = ttk.Scrollbar(table_frame, orient="vertical", command=self.daily_tree.yview)
-        tree_scroll_x = ttk.Scrollbar(table_frame, orient="horizontal", command=self.daily_tree.xview)
-        self.daily_tree.configure(yscrollcommand=tree_scroll_y.set, xscrollcommand=tree_scroll_x.set)
-        self.daily_tree.grid(row=0, column=0, sticky="nsew")
-        tree_scroll_y.grid(row=0, column=1, sticky="ns")
-        tree_scroll_x.grid(row=1, column=0, sticky="ew")
+        scaled_cols = [(col_id, col_label, self._px(col_width)) for col_id, col_label, col_width in headings]
+        self.daily_tree = FastRecordTable(
+            table_frame,
+            scaled_cols,
+            font=("Microsoft YaHei UI", 9),
+            row_height=self._tv_rowheight,
+            header_height=max(self._tv_rowheight + self._px(2), self._px(26)),
+            visible_rows=16,
+        )
+        self.daily_tree.pack(fill=tk.BOTH, expand=True)
         self.daily_tree.tag_configure("done", foreground="#107C10")
+
+    def _on_log_center_subtab_changed(self, _event=None) -> None:
+        try:
+            if self.notebook.select() != str(self.log_center_tab):
+                return
+            sub_sel = self._log_center_sub_nb.select()
+        except tk.TclError:
+            return
+        if sub_sel == str(self._daily_rec_subtab):
+            self._refresh_daily_records_table()
+        else:
+            self._refresh_log_center_files()
 
     def _on_main_tab_changed(self, _event=None) -> None:
         selected = self.notebook.select()
+        if selected != str(self.settings_tab) and self._settings_save_after_id is not None:
+            self._flush_auto_save_settings(normalize_inputs=True)
         if selected == str(self.accounts_tab):
             self._refresh_accounts_table()
         elif selected == str(self.log_center_tab):
             self._refresh_account_filter_combos()
-            self._refresh_log_center_files()
-            self._refresh_daily_records_table()
+            try:
+                sub_sel = self._log_center_sub_nb.select()
+            except tk.TclError:
+                sub_sel = str(self._run_log_subtab)
+            if sub_sel == str(self._daily_rec_subtab):
+                self._refresh_daily_records_table()
+            else:
+                self._refresh_log_center_files()
 
     def _refresh_log_center_files(self) -> None:
         files = list_log_files(LOG_DIR)
@@ -970,7 +1066,8 @@ class BingRewardsApp:
     def _reload_log_center_view(self) -> None:
         filename = self.var_log_file.get() or LOG_FILE_PATH.name
         path = LOG_DIR / filename
-        level = self.var_log_level.get() or "ALL"
+        raw_level = self.var_log_level.get().strip() or "ALL"
+        level = _LOG_LEVEL_FROM_LABEL.get(raw_level, raw_level)
         keyword = self.var_log_keyword.get().strip()
         acc_sel = self.var_log_account.get().strip()
         acc_filter = "" if acc_sel in ("", "全部账户") else acc_sel
@@ -1068,9 +1165,8 @@ class BingRewardsApp:
                 ("default", "默认账户", rec)
                 for rec in self.orchestrator.state_store.list_daily_states(limit=30)
             ]
-        for item in self.daily_tree.get_children():
-            self.daily_tree.delete(item)
 
+        rows_payload: list[tuple[tuple[str, ...], tuple[str, ...]]] = []
         completed_rows = 0
         for _acc_id, acc_name, rec in records:
             if rec.completed:
@@ -1096,14 +1192,15 @@ class BingRewardsApp:
                 f"{rec.daily_set_done}/{rec.daily_set_total}({rec.daily_set_points}分){more_cell}",
                 "已完成 ✓" if rec.desktop_rewards_done else "未执行",
                 edge_cell,
-                "🎉 中奖!" if rec.instant_win_won else ("已完成 ✓" if rec.instant_win_done else "未执行"),
+                "中奖!" if rec.instant_win_won else ("已完成 ✓" if rec.instant_win_done else "未执行"),
                 "已完成 ✓" if rec.mobile_checkin_done else "未完成",
                 f"{rec.mobile_read_count}次 ({rec.mobile_read_points}/{rec.mobile_read_max_points}分)",
                 upd_str,
             )
-            tag = ("done",) if rec.completed else ()
-            self.daily_tree.insert("", tk.END, values=values, tags=tag)
+            tags = ("done",) if rec.completed else ()
+            rows_payload.append((values, tags))
 
+        self.daily_tree.set_rows(rows_payload)
         self.daily_summary_var.set(f"共 {len(records)} 条记录，其中已全部完成 {completed_rows} 条")
 
     def _export_daily_records_csv(self) -> None:
@@ -1164,13 +1261,19 @@ class BingRewardsApp:
             messagebox.showerror("导出失败", f"导出 CSV 失败：{exc}")
 
     def _build_settings_tab(self) -> None:
-        # Pin Save / Reset bar at bottom so it stays visible without scrolling
+        # Pin Reset button + live auto-save status bar at bottom (no manual Save button needed)
         save_bar = ttk.Frame(self.settings_tab)
         save_bar.pack(side=tk.BOTTOM, fill=tk.X, pady=(8, 2))
-        ttk.Button(save_bar, text="保存配置", command=self._save_settings_clicked, width=14).pack(
-            side=tk.LEFT, padx=(0, 8)
+        ttk.Button(save_bar, text="恢复默认配置", command=self._reset_settings_clicked, width=14).pack(
+            side=tk.LEFT, padx=(0, 12)
         )
-        ttk.Button(save_bar, text="恢复默认配置", command=self._reset_settings_clicked, width=14).pack(side=tk.LEFT)
+        self.settings_status_var = tk.StringVar(value="更改选项后自动保存并立即生效")
+        self._settings_status_lbl = ttk.Label(
+            save_bar,
+            textvariable=self.settings_status_var,
+            foreground="#666666",
+        )
+        self._settings_status_lbl.pack(side=tk.LEFT, fill=tk.X, expand=True)
         ttk.Separator(self.settings_tab, orient="horizontal").pack(side=tk.BOTTOM, fill=tk.X, pady=(6, 0))
 
         # Scrollable canvas so all settings fit comfortably on any screen DPI
@@ -1212,12 +1315,6 @@ class BingRewardsApp:
         self._settings_canvas = canvas
         self.root.bind_all("<MouseWheel>", self._on_settings_mousewheel, add="+")
 
-        def _add_hint(parent: tk.Widget, text: str, pady: tuple[int, int] = (0, 4)) -> ttk.Label:
-            lbl = ttk.Label(parent, text=text, foreground="#666666", wraplength=self._px(620), justify=tk.LEFT)
-            lbl.pack(anchor=tk.W, fill=tk.X, pady=(self._px(pady[0]), self._px(pady[1])))
-            self._settings_wrap_labels.append(lbl)
-            return lbl
-
         # Group 1: Tasks & Targets
         g1 = ttk.LabelFrame(inner, text="任务范围与每日目标", padding=8)
         g1.pack(fill=tk.X, pady=(0, 8))
@@ -1243,36 +1340,27 @@ class BingRewardsApp:
 
         grid1 = ttk.Frame(g1)
         grid1.pack(fill=tk.X)
-        ttk.Label(grid1, text="PC 目标上限积分:").grid(row=0, column=0, sticky=tk.W, pady=3)
+        ttk.Label(grid1, text="PC 目标上限积分 (0为自动):").grid(row=0, column=0, sticky=tk.W, pady=3)
         self.var_pc_override = tk.StringVar()
         ttk.Entry(grid1, textvariable=self.var_pc_override, width=8).grid(row=0, column=1, sticky=tk.W, padx=(6, 8))
-        ttk.Label(grid1, text="0 = 自动读取官方上限", foreground="#666666").grid(row=0, column=2, sticky=tk.W, pady=3)
 
         ttk.Label(grid1, text="移动端阅读目标次数:").grid(row=1, column=0, sticky=tk.W, pady=3)
         self.var_read_target = tk.StringVar()
         ttk.Entry(grid1, textvariable=self.var_read_target, width=8).grid(row=1, column=1, sticky=tk.W, padx=(6, 8))
-        ttk.Label(grid1, text="默认 10 次 (共 30 分)", foreground="#666666").grid(row=1, column=2, sticky=tk.W, pady=3)
 
         ttk.Label(grid1, text="Edge 浏览目标 (分钟):").grid(row=2, column=0, sticky=tk.W, pady=3)
         self.var_edge_browse_min = tk.StringVar()
         ttk.Entry(grid1, textvariable=self.var_edge_browse_min, width=8).grid(row=2, column=1, sticky=tk.W, padx=(6, 8))
-        ttk.Label(grid1, text="默认 30 分钟 (5–120)", foreground="#666666").grid(row=2, column=2, sticky=tk.W, pady=3)
-
-        _add_hint(
-            g1,
-            "说明：开启「Edge 浏览 30 分钟」会自动复用搜索时段累计时长并在不足时补足，且运行时会自动使用右下角小窗/非最小化并开启 Edge 统计；「免费即时抽奖」仅点免费机会，绝不消耗账户积分。",
-            pady=(2, 4),
-        )
 
         self.var_random_slack = tk.BooleanVar()
         ttk.Checkbutton(
             g1,
-            text="开启防风控随机留白（偶尔少搜 1–2 次，不每天拉满）",
+            text="开启防风控随机留白",
             variable=self.var_random_slack,
         ).pack(anchor=tk.W, pady=(4, 0))
 
         # Group 2: Cooldown & Humanization
-        g2 = ttk.LabelFrame(inner, text="防风控节奏与冷却休眠（默认 5–8 分钟）", padding=8)
+        g2 = ttk.LabelFrame(inner, text="防风控节奏与冷却休眠", padding=8)
         g2.pack(fill=tk.X, pady=(0, 8))
 
         grid2 = ttk.Frame(g2)
@@ -1282,47 +1370,37 @@ class BingRewardsApp:
         cb_cooldown = ttk.Combobox(
             grid2,
             textvariable=self.var_cooldown_mode,
-            values=["adaptive", "fixed_batch"],
+            values=[label for _k, label in _COOLDOWN_MODE_OPTIONS],
             state="readonly",
-            width=14,
+            width=24,
         )
         cb_cooldown.grid(row=0, column=1, columnspan=3, sticky=tk.W, padx=6)
         cb_cooldown.bind("<MouseWheel>", self._on_settings_mousewheel)
 
-        cd_hint = ttk.Label(
-            grid2,
-            text="adaptive = 连续不加分触发冷却 / fixed_batch = 固定每批次数后冷却",
-            foreground="#666666",
-            wraplength=self._px(620),
-            justify=tk.LEFT,
-        )
-        cd_hint.grid(row=1, column=0, columnspan=4, sticky=tk.W, pady=(0, 4))
-        self._settings_wrap_labels.append(cd_hint)
-
-        ttk.Label(grid2, text="自动休眠时长 (分钟):").grid(row=2, column=0, sticky=tk.W, pady=3)
+        ttk.Label(grid2, text="自动休眠时长 (分钟):").grid(row=1, column=0, sticky=tk.W, pady=3)
         self.var_cd_min = tk.StringVar()
         self.var_cd_max = tk.StringVar()
-        ttk.Entry(grid2, textvariable=self.var_cd_min, width=6).grid(row=2, column=1, sticky=tk.W, padx=6)
-        ttk.Label(grid2, text="至").grid(row=2, column=2, sticky=tk.W)
-        ttk.Entry(grid2, textvariable=self.var_cd_max, width=6).grid(row=2, column=3, sticky=tk.W, padx=6)
+        ttk.Entry(grid2, textvariable=self.var_cd_min, width=6).grid(row=1, column=1, sticky=tk.W, padx=6)
+        ttk.Label(grid2, text="至").grid(row=1, column=2, sticky=tk.W)
+        ttk.Entry(grid2, textvariable=self.var_cd_max, width=6).grid(row=1, column=3, sticky=tk.W, padx=6)
 
-        ttk.Label(grid2, text="连续不加分阈值 / 固定每批次数:").grid(row=3, column=0, sticky=tk.W, pady=3)
+        ttk.Label(grid2, text="连续不加分阈值 / 固定每批次数:").grid(row=2, column=0, sticky=tk.W, pady=3)
         self.var_stagnant = tk.StringVar()
         self.var_batch_size = tk.StringVar()
-        ttk.Entry(grid2, textvariable=self.var_stagnant, width=6).grid(row=3, column=1, sticky=tk.W, padx=6)
-        ttk.Label(grid2, text="/").grid(row=3, column=2, sticky=tk.W)
-        ttk.Entry(grid2, textvariable=self.var_batch_size, width=6).grid(row=3, column=3, sticky=tk.W, padx=6)
+        ttk.Entry(grid2, textvariable=self.var_stagnant, width=6).grid(row=2, column=1, sticky=tk.W, padx=6)
+        ttk.Label(grid2, text="/").grid(row=2, column=2, sticky=tk.W)
+        ttk.Entry(grid2, textvariable=self.var_batch_size, width=6).grid(row=2, column=3, sticky=tk.W, padx=6)
 
-        ttk.Label(grid2, text="PC 搜索间隔 (秒):").grid(row=4, column=0, sticky=tk.W, pady=3)
+        ttk.Label(grid2, text="PC 搜索间隔 (秒):").grid(row=3, column=0, sticky=tk.W, pady=3)
         self.var_s_min = tk.StringVar()
         self.var_s_max = tk.StringVar()
-        ttk.Entry(grid2, textvariable=self.var_s_min, width=6).grid(row=4, column=1, sticky=tk.W, padx=6)
-        ttk.Label(grid2, text="至").grid(row=4, column=2, sticky=tk.W)
-        ttk.Entry(grid2, textvariable=self.var_s_max, width=6).grid(row=4, column=3, sticky=tk.W, padx=6)
+        ttk.Entry(grid2, textvariable=self.var_s_min, width=6).grid(row=3, column=1, sticky=tk.W, padx=6)
+        ttk.Label(grid2, text="至").grid(row=3, column=2, sticky=tk.W)
+        ttk.Entry(grid2, textvariable=self.var_s_max, width=6).grid(row=3, column=3, sticky=tk.W, padx=6)
 
-        ttk.Label(grid2, text="随机点击结果概率 (0–1):").grid(row=5, column=0, sticky=tk.W, pady=3)
+        ttk.Label(grid2, text="随机点击结果概率 (0–1):").grid(row=4, column=0, sticky=tk.W, pady=3)
         self.var_click_prob = tk.StringVar()
-        ttk.Entry(grid2, textvariable=self.var_click_prob, width=8).grid(row=5, column=1, sticky=tk.W, padx=6)
+        ttk.Entry(grid2, textvariable=self.var_click_prob, width=8).grid(row=4, column=1, sticky=tk.W, padx=6)
 
         # Group 3: Schedule & Autostart
         g3 = ttk.LabelFrame(inner, text="每日随机窗口定时与系统托盘", padding=8)
@@ -1360,7 +1438,7 @@ class BingRewardsApp:
         ttk.Checkbutton(grid_s_opts, text="点关闭按钮时隐藏到托盘", variable=self.var_minimize_close).grid(
             row=0, column=1, sticky=tk.W, pady=2
         )
-        ttk.Checkbutton(grid_s_opts, text="运行完退出软件（完成后自动退出）", variable=self.var_exit_after_run).grid(
+        ttk.Checkbutton(grid_s_opts, text="运行完退出软件", variable=self.var_exit_after_run).grid(
             row=1, column=0, sticky=tk.W, padx=(0, 16), pady=2
         )
         ttk.Checkbutton(grid_s_opts, text="启动时自动检查更新", variable=self.var_auto_check_update).grid(
@@ -1382,10 +1460,9 @@ class BingRewardsApp:
         )
         cb_log_mb.pack(side=tk.LEFT, padx=(6, 0))
         cb_log_mb.bind("<MouseWheel>", self._on_settings_mousewheel)
-        _add_hint(g3, "可下拉选择或手动输入 1–500 MB，超出上限后自动滚动清理旧日志", pady=(0, 2))
 
         # Group 3.5: Multi-Account Execution Strategy
-        g_multi = ttk.LabelFrame(inner, text="多账户执行策略（账户增删与独立代理请前往「账户管理」标签页）", padding=8)
+        g_multi = ttk.LabelFrame(inner, text="多账户执行策略", padding=8)
         g_multi.pack(fill=tk.X, pady=(0, 8))
 
         grid_m = ttk.Frame(g_multi)
@@ -1395,7 +1472,7 @@ class BingRewardsApp:
         cb_multi_mode = ttk.Combobox(
             grid_m,
             textvariable=self.var_multi_mode,
-            values=["sequential", "concurrent"],
+            values=[label for _k, label in _MULTI_MODE_OPTIONS],
             state="readonly",
             width=14,
         )
@@ -1421,19 +1498,13 @@ class BingRewardsApp:
         cb_multi_conc.grid(row=2, column=1, sticky=tk.W, padx=6)
         cb_multi_conc.bind("<MouseWheel>", self._on_settings_mousewheel)
 
-        _add_hint(
-            g_multi,
-            "sequential = 顺序轮流（默认，同 IP 更稳）；concurrent = 同时并发（上限 2–5）。多账户定时下各启用账户会在上方时间窗内各自独立抽签错峰启动；「运行完退出软件」仅在今日所有启用账户均结束且无未处理中奖提醒时触发。",
-            pady=(4, 0),
-        )
-
         # Group 4: Browser, Network, Custom Keywords
         g4 = ttk.LabelFrame(inner, text="Edge 路径、国内直连与自定义搜索词", padding=8)
         g4.pack(fill=tk.X, pady=(0, 8))
 
         row_b = ttk.Frame(g4)
         row_b.pack(fill=tk.X, pady=2)
-        ttk.Label(row_b, text="Edge 路径 (留空自动检测):").pack(side=tk.LEFT)
+        ttk.Label(row_b, text="Edge 路径:").pack(side=tk.LEFT)
         self.var_edge_path = tk.StringVar()
         ttk.Entry(row_b, textvariable=self.var_edge_path, width=18).pack(side=tk.LEFT, padx=6, fill=tk.X, expand=True)
         ttk.Button(row_b, text="浏览...", command=self._browse_edge).pack(side=tk.LEFT)
@@ -1445,40 +1516,150 @@ class BingRewardsApp:
         cb_edge_mode = ttk.Combobox(
             row_wm,
             textvariable=self.var_edge_window_mode,
-            values=["minimized", "small_corner", "normal"],
+            values=[label for _k, label in _EDGE_WINDOW_MODE_OPTIONS],
             state="readonly",
             width=14,
         )
         cb_edge_mode.pack(side=tk.LEFT, padx=(6, 0))
         cb_edge_mode.bind("<MouseWheel>", self._on_settings_mousewheel)
-        _add_hint(g4, "minimized = 最小化后台不抢焦点 / small_corner = 右下角小窗 / normal = 正常大窗", pady=(0, 4))
 
         self.var_bypass_proxy = tk.BooleanVar()
         ttk.Checkbutton(
             g4,
-            text="强制国内直连（Edge 与热词/移动端接口绕过系统代理）",
+            text="强制国内直连",
             variable=self.var_bypass_proxy,
-        ).pack(anchor=tk.W, pady=(2, 4))
+        ).pack(anchor=tk.W, pady=(4, 4))
 
         row_upd = ttk.Frame(g4)
-        row_upd.pack(fill=tk.X, pady=(2, 2))
-        ttk.Label(row_upd, text="更新镜像/代理 (可选，留空自动):").pack(side=tk.LEFT)
+        row_upd.pack(fill=tk.X, pady=(2, 6))
+        ttk.Label(row_upd, text="更新镜像/代理:").pack(side=tk.LEFT)
         self.var_update_mirror = tk.StringVar()
         ttk.Entry(row_upd, textvariable=self.var_update_mirror, width=18).pack(
             side=tk.LEFT, padx=(6, 0), fill=tk.X, expand=True
         )
-        _add_hint(g4, "示例：https://gh-proxy.com/ 或 http://127.0.0.1:7890（直连 GitHub 畅通可留空）", pady=(0, 6))
 
-        kw_lbl = ttk.Label(
-            g4,
-            text="自定义优先搜索词（每行一个，留空则完全使用多源热词+本地词库）:",
-            wraplength=self._px(620),
-            justify=tk.LEFT,
-        )
-        kw_lbl.pack(anchor=tk.W, fill=tk.X)
-        self._settings_wrap_labels.append(kw_lbl)
+        ttk.Label(g4, text="自定义优先搜索词（每行一个）:").pack(anchor=tk.W)
         self.custom_kw_text = tk.Text(g4, height=4, width=20, wrap=tk.WORD)
         self.custom_kw_text.pack(fill=tk.X, pady=(4, 0))
+
+        # Group 5: Project URL
+        g_proj = ttk.LabelFrame(inner, text="项目地址", padding=8)
+        g_proj.pack(fill=tk.X, pady=(0, 4))
+        row_proj = ttk.Frame(g_proj)
+        row_proj.pack(fill=tk.X)
+        ttk.Label(row_proj, text="GitHub 仓库:").pack(side=tk.LEFT)
+        self.project_url_label = ttk.Label(
+            row_proj,
+            text=GITHUB_REPO_URL,
+            foreground="#0066CC",
+            cursor="hand2",
+            font=("Microsoft YaHei UI", 9, "underline"),
+        )
+        self.project_url_label.pack(side=tk.LEFT, padx=(6, 8))
+        self.project_url_label.bind("<Button-1>", lambda _e: webbrowser.open(GITHUB_REPO_URL))
+        ttk.Button(
+            row_proj,
+            text="复制地址",
+            width=9,
+            command=self._copy_project_url,
+        ).pack(side=tk.RIGHT)
+
+        self._wire_settings_auto_save(inner)
+
+    def _wire_settings_auto_save(self, settings_root: tk.Widget) -> None:
+        """Bind all Settings widgets so changes auto-save immediately or after short debounce."""
+        self._settings_instant_vars = [
+            self.var_enable_pc,
+            self.var_enable_daily_set,
+            self.var_enable_more_act,
+            self.var_enable_desktop_rewards,
+            self.var_enable_edge_30min,
+            self.var_enable_instant_win,
+            self.var_enable_checkin,
+            self.var_enable_read,
+            self.var_random_slack,
+            self.var_sched_enabled,
+            self.var_catchup_enabled,
+            self.var_autostart,
+            self.var_minimize_close,
+            self.var_topmost,
+            self.var_exit_after_run,
+            self.var_auto_check_update,
+            self.var_bypass_proxy,
+            self.var_cooldown_mode,
+            self.var_multi_mode,
+            self.var_multi_max_conc,
+            self.var_edge_window_mode,
+        ]
+        self._settings_debounced_vars = [
+            self.var_pc_override,
+            self.var_read_target,
+            self.var_edge_browse_min,
+            self.var_cd_min,
+            self.var_cd_max,
+            self.var_stagnant,
+            self.var_batch_size,
+            self.var_s_min,
+            self.var_s_max,
+            self.var_click_prob,
+            self.var_win_start,
+            self.var_win_end,
+            self.var_catchup_delay,
+            self.var_log_max_mb,
+            self.var_multi_gap_min,
+            self.var_multi_gap_max,
+            self.var_edge_path,
+            self.var_update_mirror,
+        ]
+
+        for var in self._settings_instant_vars:
+            var.trace_add("write", lambda *_a: self._schedule_auto_save_settings(immediate=True))
+        for var in self._settings_debounced_vars:
+            var.trace_add("write", lambda *_a: self._schedule_auto_save_settings(immediate=False))
+
+        # Flush pending debounced edits on FocusOut / Return / Combobox selection
+        def _bind_tree(widget: tk.Widget) -> None:
+            if isinstance(widget, ttk.Combobox):
+                widget.bind(
+                    "<<ComboboxSelected>>",
+                    lambda _e: self._flush_auto_save_settings(normalize_inputs=True),
+                    add="+",
+                )
+                widget.bind(
+                    "<FocusOut>",
+                    lambda _e: self._flush_auto_save_settings(normalize_inputs=True),
+                    add="+",
+                )
+                widget.bind(
+                    "<Return>",
+                    lambda _e: self._flush_auto_save_settings(normalize_inputs=True),
+                    add="+",
+                )
+            elif isinstance(widget, ttk.Entry):
+                widget.bind(
+                    "<FocusOut>",
+                    lambda _e: self._flush_auto_save_settings(normalize_inputs=True),
+                    add="+",
+                )
+                widget.bind(
+                    "<Return>",
+                    lambda _e: self._flush_auto_save_settings(normalize_inputs=True),
+                    add="+",
+                )
+            for child in widget.winfo_children():
+                _bind_tree(child)
+
+        _bind_tree(settings_root)
+        self.custom_kw_text.bind(
+            "<KeyRelease>",
+            lambda _e: self._schedule_auto_save_settings(immediate=False),
+            add="+",
+        )
+        self.custom_kw_text.bind(
+            "<FocusOut>",
+            lambda _e: self._flush_auto_save_settings(normalize_inputs=False),
+            add="+",
+        )
 
     def _on_settings_mousewheel(self, event: tk.Event) -> str | None:
         """Scroll settings canvas when wheeling anywhere inside the Settings tab."""
@@ -1522,58 +1703,179 @@ class BingRewardsApp:
 
     # ---------- Config Sync ----------
 
+    def _set_settings_status(self, text: str, color: str = "#666666") -> None:
+        if hasattr(self, "settings_status_var"):
+            self.settings_status_var.set(text)
+        if hasattr(self, "_settings_status_lbl"):
+            try:
+                self._settings_status_lbl.configure(foreground=color)
+            except tk.TclError:
+                pass
+
     def _load_config_into_widgets(self) -> None:
-        c = self.config
-        self.var_enable_pc.set(c.enable_pc_search)
-        self.var_enable_daily_set.set(c.enable_daily_set)
-        self.var_enable_more_act.set(c.enable_more_activities)
-        self.var_enable_desktop_rewards.set(c.enable_desktop_rewards)
-        self.var_enable_edge_30min.set(c.enable_edge_browse_30min)
-        self.var_enable_instant_win.set(c.enable_instant_win)
-        self.var_enable_checkin.set(c.enable_mobile_checkin)
-        self.var_enable_read.set(c.enable_mobile_read)
-        self.var_pc_override.set(str(c.pc_target_points_override))
-        self.var_read_target.set(str(c.mobile_read_target_count))
-        self.var_edge_browse_min.set(str(c.edge_browse_target_minutes))
-        self.var_random_slack.set(c.random_slack_enabled)
-
-        self.var_cooldown_mode.set(c.cooldown_mode)
-        self.var_cd_min.set(str(c.cooldown_min_minutes))
-        self.var_cd_max.set(str(c.cooldown_max_minutes))
-        self.var_stagnant.set(str(c.stagnant_threshold))
-        self.var_batch_size.set(str(c.fixed_batch_size))
-        self.var_s_min.set(str(c.search_delay_min_sec))
-        self.var_s_max.set(str(c.search_delay_max_sec))
-        self.var_click_prob.set(str(c.click_result_probability))
-
-        self.var_sched_enabled.set(c.schedule_enabled)
-        self.var_win_start.set(c.schedule_window_start)
-        self.var_win_end.set(c.schedule_window_end)
-        self.var_catchup_enabled.set(c.schedule_catchup_enabled)
-        self.var_catchup_delay.set(str(c.schedule_catchup_delay_min))
-        self.var_autostart.set(c.autostart_enabled)
-        self.var_minimize_close.set(c.minimize_to_tray_on_close)
-        self.var_topmost.set(c.topmost)
-        self.var_exit_after_run.set(c.exit_after_run)
-        self.var_auto_check_update.set(c.auto_check_update)
-        self.var_log_max_mb.set(str(c.log_max_total_mb))
-        self.var_multi_mode.set(c.multi_account_mode)
-        self.var_multi_gap_min.set(str(c.multi_account_gap_min_minutes))
-        self.var_multi_gap_max.set(str(c.multi_account_gap_max_minutes))
-        self.var_multi_max_conc.set(str(c.multi_account_max_concurrency))
-
-        self.var_edge_path.set(c.edge_path)
-        self.var_edge_window_mode.set(c.edge_window_mode)
-        self.var_bypass_proxy.set(c.bypass_proxy)
-        self.var_update_mirror.set(c.update_mirror_url)
-        self.custom_kw_text.delete("1.0", tk.END)
-        if c.custom_keywords:
-            self.custom_kw_text.insert("1.0", "\n".join(c.custom_keywords))
-
-    def _save_settings_clicked(self) -> None:
+        self._loading_settings = True
         try:
-            from dataclasses import replace
+            c = self.config
+            self.var_enable_pc.set(c.enable_pc_search)
+            self.var_enable_daily_set.set(c.enable_daily_set)
+            self.var_enable_more_act.set(c.enable_more_activities)
+            self.var_enable_desktop_rewards.set(c.enable_desktop_rewards)
+            self.var_enable_edge_30min.set(c.enable_edge_browse_30min)
+            self.var_enable_instant_win.set(c.enable_instant_win)
+            self.var_enable_checkin.set(c.enable_mobile_checkin)
+            self.var_enable_read.set(c.enable_mobile_read)
+            self.var_pc_override.set(str(c.pc_target_points_override))
+            self.var_read_target.set(str(c.mobile_read_target_count))
+            self.var_edge_browse_min.set(str(c.edge_browse_target_minutes))
+            self.var_random_slack.set(c.random_slack_enabled)
 
+            self.var_cooldown_mode.set(_COOLDOWN_MODE_TO_LABEL.get(c.cooldown_mode, _COOLDOWN_MODE_TO_LABEL["adaptive"]))
+            self.var_cd_min.set(str(c.cooldown_min_minutes))
+            self.var_cd_max.set(str(c.cooldown_max_minutes))
+            self.var_stagnant.set(str(c.stagnant_threshold))
+            self.var_batch_size.set(str(c.fixed_batch_size))
+            self.var_s_min.set(str(c.search_delay_min_sec))
+            self.var_s_max.set(str(c.search_delay_max_sec))
+            self.var_click_prob.set(str(c.click_result_probability))
+
+            self.var_sched_enabled.set(c.schedule_enabled)
+            self.var_win_start.set(c.schedule_window_start)
+            self.var_win_end.set(c.schedule_window_end)
+            self.var_catchup_enabled.set(c.schedule_catchup_enabled)
+            self.var_catchup_delay.set(str(c.schedule_catchup_delay_min))
+            self.var_autostart.set(c.autostart_enabled)
+            self.var_minimize_close.set(c.minimize_to_tray_on_close)
+            self.var_topmost.set(c.topmost)
+            self.var_exit_after_run.set(c.exit_after_run)
+            self.var_auto_check_update.set(c.auto_check_update)
+            self.var_log_max_mb.set(str(c.log_max_total_mb))
+            self.var_multi_mode.set(_MULTI_MODE_TO_LABEL.get(c.multi_account_mode, _MULTI_MODE_TO_LABEL["sequential"]))
+            self.var_multi_gap_min.set(str(c.multi_account_gap_min_minutes))
+            self.var_multi_gap_max.set(str(c.multi_account_gap_max_minutes))
+            self.var_multi_max_conc.set(str(c.multi_account_max_concurrency))
+
+            self.var_edge_path.set(c.edge_path)
+            self.var_edge_window_mode.set(_EDGE_WINDOW_MODE_TO_LABEL.get(c.edge_window_mode, _EDGE_WINDOW_MODE_TO_LABEL["minimized"]))
+            self.var_bypass_proxy.set(c.bypass_proxy)
+            self.var_update_mirror.set(c.update_mirror_url)
+            self.custom_kw_text.delete("1.0", tk.END)
+            if c.custom_keywords:
+                self.custom_kw_text.insert("1.0", "\n".join(c.custom_keywords))
+        finally:
+            self._loading_settings = False
+
+    def _schedule_auto_save_settings(self, *, immediate: bool) -> None:
+        if self._loading_settings or self._exiting:
+            return
+        if self._settings_save_after_id is not None:
+            try:
+                self.root.after_cancel(self._settings_save_after_id)
+            except tk.TclError:
+                pass
+            self._settings_save_after_id = None
+        if immediate:
+            self._apply_settings_from_widgets(normalize_inputs=True)
+        else:
+            self._settings_save_after_id = self.root.after(
+                SETTINGS_AUTOSAVE_DEBOUNCE_MS,
+                self._on_debounced_auto_save,
+            )
+
+    def _on_debounced_auto_save(self) -> None:
+        self._settings_save_after_id = None
+        if not self._exiting:
+            self._apply_settings_from_widgets(normalize_inputs=False)
+
+    def _flush_auto_save_settings(self, *, normalize_inputs: bool = True) -> bool:
+        if self._loading_settings or self._exiting:
+            return False
+        if self._settings_save_after_id is not None:
+            try:
+                self.root.after_cancel(self._settings_save_after_id)
+            except tk.TclError:
+                pass
+            self._settings_save_after_id = None
+        return self._apply_settings_from_widgets(normalize_inputs=normalize_inputs)
+
+    @staticmethod
+    def _parse_int_field(raw: str, label: str) -> int:
+        s = raw.strip()
+        if not s:
+            raise ValueError(f"「{label}」不能为空")
+        try:
+            return int(s)
+        except ValueError as exc:
+            raise ValueError(f"「{label}」需为整数") from exc
+
+    @staticmethod
+    def _parse_float_field(raw: str, label: str) -> float:
+        s = raw.strip()
+        if not s:
+            raise ValueError(f"「{label}」不能为空")
+        try:
+            return float(s)
+        except ValueError as exc:
+            raise ValueError(f"「{label}」需为数字") from exc
+
+    @staticmethod
+    def _parse_hhmm_field(raw: str, label: str) -> str:
+        s = raw.strip()
+        m = _HHMM_RE.match(s)
+        if not m:
+            raise ValueError(f"「{label}」需为 HH:MM 格式")
+        hh, mm = int(m.group(1)), int(m.group(2))
+        if not (0 <= hh <= 23 and 0 <= mm <= 59):
+            raise ValueError(f"「{label}」超出 00:00–23:59")
+        return f"{hh:02d}:{mm:02d}"
+
+    def _sync_clamped_inputs_without_focus(self, cfg: AppConfig) -> None:
+        """Write clamped/normalized values back to inputs without disrupting any focused editor."""
+        focused = None
+        try:
+            focused = self.root.focus_get()
+        except tk.TclError:
+            focused = None
+        focused_var_name = ""
+        if isinstance(focused, (ttk.Entry, ttk.Combobox)):
+            try:
+                focused_var_name = str(focused.cget("textvariable") or "")
+            except tk.TclError:
+                focused_var_name = ""
+
+        pairs: list[tuple[tk.StringVar, str]] = [
+            (self.var_pc_override, str(cfg.pc_target_points_override)),
+            (self.var_read_target, str(cfg.mobile_read_target_count)),
+            (self.var_edge_browse_min, str(cfg.edge_browse_target_minutes)),
+            (self.var_cd_min, str(cfg.cooldown_min_minutes)),
+            (self.var_cd_max, str(cfg.cooldown_max_minutes)),
+            (self.var_stagnant, str(cfg.stagnant_threshold)),
+            (self.var_batch_size, str(cfg.fixed_batch_size)),
+            (self.var_s_min, str(cfg.search_delay_min_sec)),
+            (self.var_s_max, str(cfg.search_delay_max_sec)),
+            (self.var_click_prob, str(cfg.click_result_probability)),
+            (self.var_win_start, cfg.schedule_window_start),
+            (self.var_win_end, cfg.schedule_window_end),
+            (self.var_catchup_delay, str(cfg.schedule_catchup_delay_min)),
+            (self.var_log_max_mb, str(cfg.log_max_total_mb)),
+            (self.var_multi_gap_min, str(cfg.multi_account_gap_min_minutes)),
+            (self.var_multi_gap_max, str(cfg.multi_account_gap_max_minutes)),
+            (self.var_multi_max_conc, str(cfg.multi_account_max_concurrency)),
+        ]
+        self._loading_settings = True
+        try:
+            for var, expected in pairs:
+                if focused_var_name and str(var) == focused_var_name:
+                    continue
+                if var.get().strip() != expected:
+                    var.set(expected)
+        finally:
+            self._loading_settings = False
+
+    def _apply_settings_from_widgets(self, *, normalize_inputs: bool = False) -> bool:
+        """Validate widgets and automatically persist & apply any changed settings."""
+        if self._loading_settings or self._exiting:
+            return False
+        try:
             new_cfg = replace(self.config)
             new_cfg.enable_pc_search = self.var_enable_pc.get()
             new_cfg.enable_daily_set = self.var_enable_daily_set.get()
@@ -1583,59 +1885,78 @@ class BingRewardsApp:
             new_cfg.enable_instant_win = self.var_enable_instant_win.get()
             new_cfg.enable_mobile_checkin = self.var_enable_checkin.get()
             new_cfg.enable_mobile_read = self.var_enable_read.get()
-            new_cfg.pc_target_points_override = int(self.var_pc_override.get().strip() or "0")
-            new_cfg.mobile_read_target_count = int(self.var_read_target.get().strip() or "10")
-            new_cfg.edge_browse_target_minutes = int(self.var_edge_browse_min.get().strip() or "30")
+            new_cfg.pc_target_points_override = self._parse_int_field(self.var_pc_override.get(), "PC目标上限")
+            new_cfg.mobile_read_target_count = self._parse_int_field(self.var_read_target.get(), "阅读目标次数")
+            new_cfg.edge_browse_target_minutes = self._parse_int_field(self.var_edge_browse_min.get(), "Edge浏览目标")
             new_cfg.random_slack_enabled = self.var_random_slack.get()
 
-            new_cfg.cooldown_mode = self.var_cooldown_mode.get().strip() or "adaptive"
-            new_cfg.cooldown_min_minutes = int(self.var_cd_min.get().strip() or "5")
-            new_cfg.cooldown_max_minutes = int(self.var_cd_max.get().strip() or "8")
-            new_cfg.stagnant_threshold = int(self.var_stagnant.get().strip() or "2")
-            new_cfg.fixed_batch_size = int(self.var_batch_size.get().strip() or "4")
-            new_cfg.search_delay_min_sec = int(self.var_s_min.get().strip() or "12")
-            new_cfg.search_delay_max_sec = int(self.var_s_max.get().strip() or "25")
-            new_cfg.click_result_probability = float(self.var_click_prob.get().strip() or "0.35")
+            raw_cd_mode = self.var_cooldown_mode.get().strip()
+            new_cfg.cooldown_mode = _COOLDOWN_MODE_FROM_LABEL.get(raw_cd_mode, raw_cd_mode or "adaptive")
+            new_cfg.cooldown_min_minutes = self._parse_int_field(self.var_cd_min.get(), "休眠最小时长")
+            new_cfg.cooldown_max_minutes = self._parse_int_field(self.var_cd_max.get(), "休眠最大时长")
+            new_cfg.stagnant_threshold = self._parse_int_field(self.var_stagnant.get(), "不加分阈值")
+            new_cfg.fixed_batch_size = self._parse_int_field(self.var_batch_size.get(), "固定每批次数")
+            new_cfg.search_delay_min_sec = self._parse_int_field(self.var_s_min.get(), "搜索最小间隔")
+            new_cfg.search_delay_max_sec = self._parse_int_field(self.var_s_max.get(), "搜索最大间隔")
+            new_cfg.click_result_probability = self._parse_float_field(self.var_click_prob.get(), "随机点击概率")
 
             new_cfg.schedule_enabled = self.var_sched_enabled.get()
-            new_cfg.schedule_window_start = self.var_win_start.get().strip() or "09:00"
-            new_cfg.schedule_window_end = self.var_win_end.get().strip() or "11:30"
+            new_cfg.schedule_window_start = self._parse_hhmm_field(self.var_win_start.get(), "定时开始时间")
+            new_cfg.schedule_window_end = self._parse_hhmm_field(self.var_win_end.get(), "定时结束时间")
             new_cfg.schedule_catchup_enabled = self.var_catchup_enabled.get()
-            new_cfg.schedule_catchup_delay_min = int(self.var_catchup_delay.get().strip() or "3")
+            new_cfg.schedule_catchup_delay_min = self._parse_int_field(self.var_catchup_delay.get(), "补跑延迟")
             new_cfg.autostart_enabled = self.var_autostart.get()
             new_cfg.minimize_to_tray_on_close = self.var_minimize_close.get()
             new_cfg.topmost = self.var_topmost.get()
             new_cfg.exit_after_run = self.var_exit_after_run.get()
             new_cfg.auto_check_update = self.var_auto_check_update.get()
-            new_cfg.log_max_total_mb = int(self.var_log_max_mb.get().strip() or "10")
-            new_cfg.multi_account_mode = self.var_multi_mode.get().strip() or "sequential"
-            new_cfg.multi_account_gap_min_minutes = int(self.var_multi_gap_min.get().strip() or "1")
-            new_cfg.multi_account_gap_max_minutes = int(self.var_multi_gap_max.get().strip() or "3")
-            new_cfg.multi_account_max_concurrency = int(self.var_multi_max_conc.get().strip() or "2")
+            new_cfg.log_max_total_mb = self._parse_int_field(self.var_log_max_mb.get(), "日志容量上限")
+            raw_multi_mode = self.var_multi_mode.get().strip()
+            new_cfg.multi_account_mode = _MULTI_MODE_FROM_LABEL.get(raw_multi_mode, raw_multi_mode or "sequential")
+            new_cfg.multi_account_gap_min_minutes = self._parse_int_field(self.var_multi_gap_min.get(), "切换最小间隔")
+            new_cfg.multi_account_gap_max_minutes = self._parse_int_field(self.var_multi_gap_max.get(), "切换最大间隔")
+            new_cfg.multi_account_max_concurrency = self._parse_int_field(self.var_multi_max_conc.get(), "最大并发数")
 
             new_cfg.edge_path = self.var_edge_path.get().strip()
-            new_cfg.edge_window_mode = self.var_edge_window_mode.get().strip() or "minimized"
+            raw_edge_mode = self.var_edge_window_mode.get().strip()
+            new_cfg.edge_window_mode = _EDGE_WINDOW_MODE_FROM_LABEL.get(raw_edge_mode, raw_edge_mode or "minimized")
             new_cfg.bypass_proxy = self.var_bypass_proxy.get()
             new_cfg.update_mirror_url = self.var_update_mirror.get().strip()
             raw_kw = self.custom_kw_text.get("1.0", tk.END).splitlines()
             new_cfg.custom_keywords = [line.strip() for line in raw_kw if line.strip()]
 
-            new_cfg.validate()
             if new_cfg.schedule_window_start > new_cfg.schedule_window_end:
-                messagebox.showerror(
-                    "时间窗口无效",
-                    f"定时窗口开始时间 ({new_cfg.schedule_window_start}) 不能晚于结束时间 ({new_cfg.schedule_window_end})。",
+                self._set_settings_status(
+                    f"暂未保存：定时开始时间 ({new_cfg.schedule_window_start}) 不能晚于结束时间 ({new_cfg.schedule_window_end})",
+                    "#B26A00",
                 )
-                return
+                return False
 
-            prev_mode = self.config.edge_window_mode
-            prev_edge_30m = self.config.enable_edge_browse_30min
+            new_cfg.validate()
+        except ValueError as exc:
+            self._set_settings_status(f"暂未保存：{exc}（修正后自动保存）", "#B26A00")
+            return False
+
+        old_cfg = self.config
+        if new_cfg == old_cfg:
+            if normalize_inputs:
+                self._sync_clamped_inputs_without_focus(new_cfg)
+            return True
+
+        try:
             save_config(new_cfg)
-            self.config = new_cfg
+        except Exception as exc:
+            self._set_settings_status(f"自动保存失败：{exc}", "#C62828")
+            return False
+
+        self.config = new_cfg
+        if new_cfg.autostart_enabled != old_cfg.autostart_enabled:
             set_autostart(new_cfg.autostart_enabled)
+        if new_cfg.topmost != old_cfg.topmost:
             self.root.attributes("-topmost", new_cfg.topmost)
-            if not new_cfg.exit_after_run:
-                self._cancel_auto_exit()
+        if not new_cfg.exit_after_run and old_cfg.exit_after_run:
+            self._cancel_auto_exit()
+        if new_cfg.log_max_total_mb != old_cfg.log_max_total_mb:
             freed_log_bytes = apply_log_size_limit(self.logger, new_cfg.log_max_total_mb)
             if freed_log_bytes > 0:
                 self.logger.info(
@@ -1643,25 +1964,48 @@ class BingRewardsApp:
                     new_cfg.log_max_total_mb,
                     freed_log_bytes / (1024 * 1024),
                 )
-            if new_cfg.edge_window_mode != prev_mode or new_cfg.enable_edge_browse_30min != prev_edge_30m:
-                if self.multi_manager is not None:
-                    self.multi_manager.apply_live_window_mode(new_cfg.edge_window_mode)
-                else:
-                    self.orchestrator.apply_live_window_mode(new_cfg.edge_window_mode)
+        if (
+            new_cfg.edge_window_mode != old_cfg.edge_window_mode
+            or new_cfg.enable_edge_browse_30min != old_cfg.enable_edge_browse_30min
+        ):
             if self.multi_manager is not None:
-                self.multi_manager.notify_config_changed()
-            self._load_config_into_widgets()
-            self._refresh_account_views()
-            self._apply_snapshot(self._current_snapshot())
+                self.multi_manager.apply_live_window_mode(new_cfg.edge_window_mode)
+            else:
+                self.orchestrator.apply_live_window_mode(new_cfg.edge_window_mode)
+        if self.multi_manager is not None:
+            self.multi_manager.notify_config_changed()
+
+        if normalize_inputs:
+            self._sync_clamped_inputs_without_focus(new_cfg)
+        self._refresh_account_views()
+        self._apply_snapshot(self._current_snapshot())
+
+        sched_changed = (
+            new_cfg.schedule_enabled != old_cfg.schedule_enabled
+            or new_cfg.schedule_window_start != old_cfg.schedule_window_start
+            or new_cfg.schedule_window_end != old_cfg.schedule_window_end
+            or new_cfg.schedule_catchup_enabled != old_cfg.schedule_catchup_enabled
+            or new_cfg.schedule_catchup_delay_min != old_cfg.schedule_catchup_delay_min
+        )
+        if sched_changed:
             self.scheduler.recompute_plan()
-            self.logger.info("配置已保存并生效。")
-            messagebox.showinfo("保存成功", "配置已保存并立即生效。")
-        except Exception as exc:
-            messagebox.showerror("配置无效", f"请检查输入的数字或时间格式：{exc}")
+
+        self.logger.info("配置已自动保存并生效。")
+        self._set_settings_status(
+            f"已自动保存并生效 ({datetime.now().strftime('%H:%M:%S')})",
+            "#107C10",
+        )
+        return True
 
     def _reset_settings_clicked(self) -> None:
         if not messagebox.askyesno("确认重置", "确定要恢复全部参数为默认配置吗？"):
             return
+        if self._settings_save_after_id is not None:
+            try:
+                self.root.after_cancel(self._settings_save_after_id)
+            except tk.TclError:
+                pass
+            self._settings_save_after_id = None
         self.config = AppConfig()
         save_config(self.config)
         set_autostart(False)
@@ -1669,8 +2013,16 @@ class BingRewardsApp:
         self._cancel_auto_exit()
         apply_log_size_limit(self.logger, self.config.log_max_total_mb)
         self._load_config_into_widgets()
+        if self.multi_manager is not None:
+            self.multi_manager.notify_config_changed()
+        self._refresh_account_views()
+        self._apply_snapshot(self._current_snapshot())
         self.scheduler.recompute_plan()
         self.logger.info("已恢复默认配置。")
+        self._set_settings_status(
+            f"已恢复默认配置 ({datetime.now().strftime('%H:%M:%S')})",
+            "#107C10",
+        )
 
     def _browse_edge(self) -> None:
         selected = filedialog.askopenfilename(
@@ -1679,6 +2031,15 @@ class BingRewardsApp:
         )
         if selected:
             self.var_edge_path.set(selected)
+            self._flush_auto_save_settings(normalize_inputs=True)
+
+    def _copy_project_url(self) -> None:
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(GITHUB_REPO_URL)
+            self._set_settings_status("已复制项目地址到剪贴板", "#107C10")
+        except tk.TclError:
+            pass
 
     # ---------- Multi-Account UI Helpers & Dialogs ----------
 
@@ -2448,7 +2809,8 @@ class BingRewardsApp:
             except tk.TclError:
                 log_center_active = False
             if log_center_active and self.var_log_file.get() == LOG_FILE_PATH.name:
-                sel_level = self.var_log_level.get() or "ALL"
+                raw_sel_level = self.var_log_level.get().strip() or "ALL"
+                sel_level = _LOG_LEVEL_FROM_LABEL.get(raw_sel_level, raw_sel_level)
                 kw = self.var_log_keyword.get().strip()
                 kw_low = kw.lower()
                 acc_sel = self.var_log_account.get().strip()
@@ -2614,30 +2976,32 @@ class BingRewardsApp:
             self.win_alert_frame.pack_forget()
 
     def _reveal_window_smoothly(self, focus: bool = True) -> None:
-        """Show window only after layout & first paint finish to avoid a DWM black frame flash."""
-        if self._window_hicon is None:
-            self._window_hicon = apply_tk_window_icon(self.root)
-        hidden_for_paint = False
+        """Show window only after layout & first paint finish via DWMWA_CLOAK (no WS_EX_LAYERED)."""
+        if self._revealing_window:
+            return
+        self._revealing_window = True
         try:
-            self.root.attributes("-alpha", 0.0)
-            hidden_for_paint = True
-        except tk.TclError:
-            pass
-        try:
-            self.root.deiconify()
-            self.root.state("normal")
-            self.root.update_idletasks()
-            self._sync_body_host_now()
-            self.root.update_idletasks()
+            if self._window_hicon is None:
+                self._window_hicon = apply_tk_window_icon(self.root)
+            if not self._backdrop_brush_applied:
+                self._backdrop_brush_applied = apply_tk_window_backdrop_brush(self.root)
+            cloaked = set_tk_window_cloaked(self.root, True)
+            try:
+                self.root.deiconify()
+                self.root.state("normal")
+                self.root.update_idletasks()
+                self._sync_body_host_now()
+                # Complete initial WM_PAINT while cloaked so presentation has zero black blocks
+                self.root.update()
+            finally:
+                if cloaked:
+                    set_tk_window_cloaked(self.root, False)
+            self._root_was_unmapped = False
+            self.root.lift()
+            if focus:
+                self.root.focus_force()
         finally:
-            if hidden_for_paint:
-                try:
-                    self.root.attributes("-alpha", 1.0)
-                except tk.TclError:
-                    pass
-        self.root.lift()
-        if focus:
-            self.root.focus_force()
+            self._revealing_window = False
 
     def _show_window(self) -> None:
         self._acknowledge_win_alert("打开主窗口")
@@ -2646,6 +3010,8 @@ class BingRewardsApp:
         self.root.after(200, self._auto_refresh_points)
 
     def _hide_to_tray(self) -> None:
+        if self._settings_save_after_id is not None:
+            self._flush_auto_save_settings(normalize_inputs=True)
         self.root.withdraw()
         if not self._tray_notified_hide and self._tray_icon is not None:
             self._tray_notified_hide = True
@@ -2689,6 +3055,106 @@ class BingRewardsApp:
 
         threading.Thread(target=_worker, name="UpdateChecker", daemon=True).start()
 
+    def _show_update_dialog(
+        self,
+        title: str,
+        message: str,
+        *,
+        release_url: str = "",
+        primary_text: str = "",
+        on_primary: Callable[[], None] | None = None,
+        close_text: str = "关闭",
+        is_error: bool = False,
+    ) -> tk.Toplevel:
+        """Show a clean update dialog with a clickable GitHub manual-update link."""
+        target_url = (release_url or GITHUB_RELEASES_URL).strip() or GITHUB_RELEASES_URL
+        dlg = tk.Toplevel(self.root)
+        dlg.withdraw()
+        dlg.title(title)
+        dlg.transient(self.root)
+        dlg.resizable(False, False)
+        root_bg = self._style.lookup("TFrame", "background") or "#F0F0F0"
+        try:
+            dlg.configure(background=root_bg)
+        except tk.TclError:
+            pass
+
+        p12, p8, p6 = self._px(12), self._px(8), self._px(6)
+        body = ttk.Frame(dlg, padding=p12)
+        body.pack(fill=tk.BOTH, expand=True)
+
+        msg_fg = "#B00020" if is_error else "#1F1F1F"
+        ttk.Label(
+            body,
+            text=message,
+            foreground=msg_fg,
+            wraplength=self._px(460),
+            justify=tk.LEFT,
+        ).pack(anchor=tk.W, fill=tk.X)
+
+        ttk.Separator(body, orient="horizontal").pack(fill=tk.X, pady=(p8, p8))
+
+        manual_frame = ttk.Frame(body)
+        manual_frame.pack(fill=tk.X, pady=(0, p8))
+        ttk.Label(
+            manual_frame,
+            text="若无法更新，请到 GitHub 手动更新：",
+            foreground="#444444",
+        ).pack(anchor=tk.W)
+        link_lbl = ttk.Label(
+            manual_frame,
+            text=target_url,
+            foreground="#0066CC",
+            cursor="hand2",
+            font=("Microsoft YaHei UI", 9, "underline"),
+            wraplength=self._px(460),
+            justify=tk.LEFT,
+        )
+        link_lbl.pack(anchor=tk.W, pady=(self._px(2), 0))
+        link_lbl.bind("<Button-1>", lambda _e: webbrowser.open(target_url))
+
+        btn_bar = ttk.Frame(body)
+        btn_bar.pack(fill=tk.X, pady=(p6, 0))
+
+        def _close() -> None:
+            try:
+                dlg.destroy()
+            except tk.TclError:
+                pass
+
+        def _do_primary() -> None:
+            _close()
+            if on_primary is not None:
+                on_primary()
+
+        ttk.Button(btn_bar, text=close_text, command=_close, width=10).pack(side=tk.RIGHT)
+        ttk.Button(
+            btn_bar,
+            text="前往 GitHub 手动更新",
+            command=lambda: webbrowser.open(target_url),
+        ).pack(side=tk.RIGHT, padx=(0, p8))
+        if primary_text and on_primary is not None:
+            ttk.Button(btn_bar, text=primary_text, command=_do_primary, width=13).pack(
+                side=tk.RIGHT, padx=(0, p8)
+            )
+
+        apply_tk_window_backdrop_brush(dlg)
+        apply_tk_window_icon(dlg)
+        dlg.update_idletasks()
+        w = max(self._px(480), dlg.winfo_reqwidth())
+        h = dlg.winfo_reqheight()
+        rx = self.root.winfo_rootx()
+        ry = self.root.winfo_rooty()
+        rw = max(self.root.winfo_width(), self._px(680))
+        rh = max(self.root.winfo_height(), self._px(520))
+        x = max(0, rx + (rw - w) // 2)
+        y = max(0, ry + (rh - h) // 2)
+        dlg.geometry(f"{w}x{h}+{x}+{y}")
+        dlg.deiconify()
+        dlg.grab_set()
+        dlg.focus_force()
+        return dlg
+
     def _on_update_check_done(
         self,
         info: UpdateInfo | None,
@@ -2704,7 +3170,13 @@ class BingRewardsApp:
             self.update_btn.config(text=f"检查更新 (v{APP_VERSION})")
             if not silent:
                 self.logger.warning("检查更新失败: %s", error)
-                messagebox.showwarning("检查更新失败", error)
+                self._show_update_dialog(
+                    "检查更新失败",
+                    error,
+                    release_url=GITHUB_RELEASES_URL,
+                    close_text="确定",
+                    is_error=True,
+                )
             return
 
         if info is None:
@@ -2725,9 +3197,11 @@ class BingRewardsApp:
             self.update_btn.config(text=f"检查更新 (v{APP_VERSION})")
             if not silent:
                 note = f"\n\n{info.release_notes}" if "尚未发布" in (info.release_notes or "") else ""
-                messagebox.showinfo(
+                self._show_update_dialog(
                     "已是最新版本",
                     f"当前版本 v{info.current_version} 已是最新（远端最新：v{info.latest_version}）。{note}",
+                    release_url=info.release_url or GITHUB_RELEASES_URL,
+                    close_text="确定",
                 )
 
     def _prompt_install_update(self, info: UpdateInfo) -> None:
@@ -2736,17 +3210,18 @@ class BingRewardsApp:
         notes_preview = (info.release_notes or "无详细更新说明").strip()
         if len(notes_preview) > 500:
             notes_preview = notes_preview[:500].rstrip() + "..."
+        rel_url = info.release_url or GITHUB_RELEASES_URL
 
         if not info.download_url or not info.expected_sha256:
-            if messagebox.askyesno(
+            self._show_update_dialog(
                 f"发现新版本 v{info.latest_version}",
                 f"当前版本：v{info.current_version}\n"
                 f"最新版本：v{info.latest_version}\n\n"
                 f"更新说明：\n{notes_preview}\n\n"
-                f"该版本未附带自动热更新包（或缺少 SHA-256 校验），是否打开 GitHub 发布页手动查看？",
-            ):
-                if info.release_url:
-                    webbrowser.open(info.release_url)
+                f"该版本未附带自动热更新包（或缺少 SHA-256 校验）。",
+                release_url=rel_url,
+                close_text="关闭",
+            )
             return
 
         size_kb = max(1, round(info.asset_size / 1024)) if info.asset_size > 0 else 80
@@ -2755,17 +3230,17 @@ class BingRewardsApp:
             if self._is_any_running()
             else ""
         )
-        ok = messagebox.askyesno(
+        self._show_update_dialog(
             f"发现新版本 v{info.latest_version}",
             f"当前版本：v{info.current_version}  →  最新版本：v{info.latest_version}\n"
             f"热更新包大小：约 {size_kb} KB（SHA-256 校验 · 保留全部 data 登录态）\n"
             f"{running_tip}\n"
-            f"更新说明：\n{notes_preview}\n\n"
-            f"是否立即下载并重启完成热更新？",
+            f"更新说明：\n{notes_preview}",
+            release_url=rel_url,
+            primary_text="立即热更新",
+            on_primary=lambda: self._begin_download_and_apply_update(info),
+            close_text="稍后再说",
         )
-        if not ok:
-            return
-        self._begin_download_and_apply_update(info)
 
     def _begin_download_and_apply_update(self, info: UpdateInfo) -> None:
         if self._update_busy or self._exiting:
@@ -2798,10 +3273,17 @@ class BingRewardsApp:
         self._update_busy = False
         if self._exiting:
             return
+        rel_url = info.release_url or GITHUB_RELEASES_URL
         if error:
             self.update_btn.config(state=tk.NORMAL, text=f"发现新版本 v{info.latest_version}")
             self.logger.error("下载/校验更新包失败: %s", error)
-            messagebox.showerror("更新失败", f"下载或校验更新包失败：\n{error}")
+            self._show_update_dialog(
+                "更新失败",
+                f"下载或校验更新包失败：\n{error}",
+                release_url=rel_url,
+                close_text="确定",
+                is_error=True,
+            )
             return
 
         self.logger.info("更新包 v%s 下载并校验通过，正在关闭当前实例并交由原生启动器完成替换重启...", info.latest_version)
@@ -2817,7 +3299,13 @@ class BingRewardsApp:
         except Exception as exc:
             self.update_btn.config(state=tk.NORMAL, text=f"发现新版本 v{info.latest_version}")
             self.logger.error("拉起启动器应用更新失败: %s", exc)
-            messagebox.showerror("更新失败", f"无法启动更新应用器：{exc}")
+            self._show_update_dialog(
+                "更新失败",
+                f"无法启动更新应用器：{exc}",
+                release_url=rel_url,
+                close_text="确定",
+                is_error=True,
+            )
 
     def _on_run_completed_from_thread(self) -> None:
         self._post_ui(self._handle_run_completed)
@@ -2859,6 +3347,8 @@ class BingRewardsApp:
     def _exit_app(self) -> None:
         if self._exiting:
             return
+        if self._settings_save_after_id is not None:
+            self._flush_auto_save_settings(normalize_inputs=True)
         self._exiting = True
         self._cancel_auto_exit()
         self._win_alert_active = False

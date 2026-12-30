@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from .paths import CONFIG_PATH, detect_edge_executable, ensure_directories
+from .version import DEFAULT_UPDATE_MIRROR_URL
 
 
 @dataclass
@@ -69,7 +70,7 @@ class AppConfig:
     minimize_to_tray_on_close: bool = True
     exit_after_run: bool = False
     auto_check_update: bool = True
-    update_mirror_url: str = ""
+    update_mirror_url: str = DEFAULT_UPDATE_MIRROR_URL
     log_max_total_mb: int = 10
     custom_keywords: list[str] = field(default_factory=list)
 

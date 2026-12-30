@@ -374,6 +374,110 @@ def destroy_hicon(hicon: int | None) -> None:
         pass
 
 
+_DWMWA_CLOAK = 13
+_GCLP_HBRBACKGROUND = -10
+_COLOR_BTNFACE = 15
+_GWL_EXSTYLE = -20
+_WS_EX_LAYERED = 0x00080000
+
+
+def _tk_top_hwnd(tk_root) -> int:
+    """Return the native outer Win32 HWND for a Tk root window."""
+    if sys.platform != "win32":
+        return 0
+    try:
+        tk_root.update_idletasks()
+        hwnd = _user32.GetParent(tk_root.winfo_id()) or tk_root.winfo_id()
+        return int(hwnd or 0)
+    except Exception:
+        return 0
+
+
+def set_tk_window_cloaked(tk_root, cloaked: bool) -> bool:
+    """Hide or reveal a Tk window via DWMWA_CLOAK without setting WS_EX_LAYERED.
+
+    Using Tk's ``-alpha 0.0`` leaves ``WS_EX_LAYERED`` permanently attached on
+    Windows, causing DWM to flash black blocks whenever the window is later
+    restored from the taskbar. ``DWMWA_CLOAK`` avoids layered redirection while
+    allowing full first-frame painting before presentation.
+    """
+    if sys.platform != "win32":
+        return False
+    hwnd = _tk_top_hwnd(tk_root)
+    if not hwnd:
+        return False
+    try:
+        dwmapi = ctypes.windll.dwmapi
+        dwmapi.DwmSetWindowAttribute.argtypes = [
+            HWND,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+        ]
+        dwmapi.DwmSetWindowAttribute.restype = ctypes.c_long
+        flag = wintypes.BOOL(1 if cloaked else 0)
+        hr = int(
+            dwmapi.DwmSetWindowAttribute(
+                HWND(hwnd),
+                wintypes.DWORD(_DWMWA_CLOAK),
+                ctypes.byref(flag),
+                wintypes.DWORD(ctypes.sizeof(flag)),
+            )
+        )
+        return hr == 0
+    except Exception:
+        return False
+
+
+def apply_tk_window_backdrop_brush(tk_root) -> bool:
+    """Assign system BTNFACE background brush to the Tk top-level window class.
+
+    Tk 8.6 registers its Windows window class with ``hbrBackground = NULL``,
+    which leaves DWM surfaces black during taskbar restore before child widgets
+    finish painting. Setting ``COLOR_BTNFACE`` ensures unpainted areas match
+    the light native window background instead of flashing black blocks.
+    """
+    if sys.platform != "win32":
+        return False
+    hwnd = _tk_top_hwnd(tk_root)
+    if not hwnd:
+        return False
+    try:
+        is64 = ctypes.sizeof(ctypes.c_void_p) == 8
+        set_cls = _user32.SetClassLongPtrW if is64 else _user32.SetClassLongW
+        set_cls.argtypes = [HWND, ctypes.c_int, ctypes.c_size_t]
+        set_cls.restype = ctypes.c_size_t
+        _user32.GetSysColorBrush.argtypes = [ctypes.c_int]
+        _user32.GetSysColorBrush.restype = ctypes.c_size_t
+        brush = _user32.GetSysColorBrush(_COLOR_BTNFACE)
+        if not brush:
+            return False
+        set_cls(HWND(hwnd), _GCLP_HBRBACKGROUND, brush)
+        # Also ensure child Tk container matches BTNFACE brush
+        inner_hwnd = int(tk_root.winfo_id() or 0)
+        if inner_hwnd and inner_hwnd != hwnd:
+            set_cls(HWND(inner_hwnd), _GCLP_HBRBACKGROUND, brush)
+        return True
+    except Exception:
+        return False
+
+
+def has_tk_window_layered_style(tk_root) -> bool:
+    """Inspect whether the Tk top-level HWND has WS_EX_LAYERED attached (for diagnostics/tests)."""
+    if sys.platform != "win32":
+        return False
+    hwnd = _tk_top_hwnd(tk_root)
+    if not hwnd:
+        return False
+    try:
+        _user32.GetWindowLongW.argtypes = [HWND, ctypes.c_int]
+        _user32.GetWindowLongW.restype = ctypes.c_long
+        ex = int(_user32.GetWindowLongW(HWND(hwnd), _GWL_EXSTYLE))
+        return bool(ex & _WS_EX_LAYERED)
+    except Exception:
+        return False
+
+
 class WindowsTrayIcon:
     """Native Windows system tray icon with menu, double/left click restore, and notifications."""
 

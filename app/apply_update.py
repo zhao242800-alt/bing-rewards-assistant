@@ -143,34 +143,102 @@ def _clear_pycaches(root: Path) -> None:
             shutil.rmtree(p, ignore_errors=True)
 
 
-def _backup_current_code() -> None:
-    if BACKUP_DIR.exists():
-        shutil.rmtree(BACKUP_DIR, ignore_errors=True)
-    BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+def _copy_file_with_retry(src_file: Path, dst_file: Path, retries: int = 4) -> None:
+    dst_file.parent.mkdir(parents=True, exist_ok=True)
+    last_exc: Exception | None = None
+    for attempt in range(max(1, retries)):
+        try:
+            shutil.copy2(src_file, dst_file)
+            return
+        except OSError as exc:
+            last_exc = exc
+            if attempt + 1 < retries:
+                time.sleep(0.25 * (attempt + 1))
+    if last_exc is not None:
+        raise last_exc
+
+
+def _write_stream_with_retry(zf: zipfile.ZipFile, info: zipfile.ZipInfo, dest: Path, retries: int = 4) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    last_exc: Exception | None = None
+    for attempt in range(max(1, retries)):
+        try:
+            with zf.open(info, "r") as src_fh, dest.open("wb") as dst_fh:
+                shutil.copyfileobj(src_fh, dst_fh)
+            return
+        except OSError as exc:
+            last_exc = exc
+            if attempt + 1 < retries:
+                time.sleep(0.25 * (attempt + 1))
+    if last_exc is not None:
+        raise last_exc
+
+
+def _prune_old_backups(keep_dir: Path | None = None) -> None:
+    """Best-effort cleanup of older backup directories without failing on OneDrive/AV locks."""
+    if not UPDATES_DIR.is_dir():
+        return
+    for entry in list(UPDATES_DIR.iterdir()):
+        if not entry.is_dir():
+            continue
+        if entry.name != "backup" and not entry.name.startswith("backup_"):
+            continue
+        if keep_dir is not None and entry.resolve() == keep_dir.resolve():
+            continue
+        shutil.rmtree(entry, ignore_errors=True)
+
+
+def _backup_current_code() -> Path:
+    """Back up current app.py and src/ into a fresh timestamped directory (immune to locked legacy backup/)."""
+    UPDATES_DIR.mkdir(parents=True, exist_ok=True)
+    _prune_old_backups()
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    backup_dir = UPDATES_DIR / f"backup_{stamp}_{os.getpid()}"
+    backup_dir.mkdir(parents=True, exist_ok=True)
+
     if APP_PY_PATH.is_file():
-        shutil.copy2(APP_PY_PATH, BACKUP_DIR / "app.py")
+        _copy_file_with_retry(APP_PY_PATH, backup_dir / "app.py")
     src_dir = APP_DIR / "src"
     if src_dir.is_dir():
         shutil.copytree(
             src_dir,
-            BACKUP_DIR / "src",
+            backup_dir / "src",
             ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
+            dirs_exist_ok=True,
         )
-    _write_log(f"Backed up current app.py and src/ to {BACKUP_DIR}")
+    _write_log(f"Backed up current app.py and src/ to {backup_dir}")
+    return backup_dir
 
 
-def _restore_backup_code() -> None:
-    bak_app = BACKUP_DIR / "app.py"
-    bak_src = BACKUP_DIR / "src"
-    if bak_app.is_file():
-        shutil.copy2(bak_app, APP_PY_PATH)
-    if bak_src.is_dir():
-        target_src = APP_DIR / "src"
-        if target_src.exists():
-            shutil.rmtree(target_src, ignore_errors=True)
-        shutil.copytree(bak_src, target_src)
+def _restore_backup_code(backup_dir: Path) -> None:
+    """Restore backed-up app.py and src/ in-place without deleting app/src first (safe under OneDrive locks)."""
+    bak_app = backup_dir / "app.py"
+    bak_src = backup_dir / "src"
+    if not bak_app.is_file() or not bak_src.is_dir():
+        raise RuntimeError(f"Backup incomplete at {backup_dir}, refusing destructive rollback")
+    bak_py_files = list(bak_src.rglob("*.py"))
+    if not bak_py_files:
+        raise RuntimeError(f"Backup src/ has no .py files at {backup_dir}, refusing destructive rollback")
+
+    _copy_file_with_retry(bak_app, APP_PY_PATH)
+    target_src = APP_DIR / "src"
+    target_src.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(bak_src, target_src, dirs_exist_ok=True)
+
+    # Remove only extra .py files that did not exist in the backup (never rmtree target_src!)
+    bak_rel_py = {p.relative_to(bak_src) for p in bak_py_files}
+    for cur_py in list(target_src.rglob("*.py")):
+        try:
+            rel = cur_py.relative_to(target_src)
+        except ValueError:
+            continue
+        if rel not in bak_rel_py:
+            try:
+                cur_py.unlink(missing_ok=True)
+            except OSError:
+                pass
     _clear_pycaches(APP_DIR)
-    _write_log(f"Restored backup code from {BACKUP_DIR}")
+    _write_log(f"Restored backup code from {backup_dir}")
 
 
 def _launch_app(relaunch_args: list[str], boot_timeout_sec: float = 6.0, kill_on_fail: bool = True) -> bool:
@@ -186,6 +254,14 @@ def _launch_app(relaunch_args: list[str], boot_timeout_sec: float = 6.0, kill_on
     while time.monotonic() < deadline:
         time.sleep(0.2)
         if BOOT_MARKER_PATH.is_file():
+            # Confirm app did not crash immediately after writing early .boot_ok marker (rc != 0)
+            rc = proc.poll()
+            if rc is None:
+                time.sleep(0.4)
+                rc = proc.poll()
+            if rc is not None and rc != 0:
+                _write_log(f"ERROR: app.py crashed right after .boot_ok with rc={rc}")
+                return False
             _write_log("Verified: app.py booted cleanly (.boot_ok detected).")
             return True
         if proc.poll() is not None:
@@ -269,9 +345,17 @@ def main(argv: list[str] | None = None) -> int:
         _show_box(f"更新包安全校验未通过：{exc}\n\n已取消更新并启动原版本。", 0x10)
         return 0 if _launch_app(relaunch_args, boot_timeout_sec=5.0, kill_on_fail=False) else 1
 
-    # Backup and extract atomically
+    # Step 1: Back up current working code BEFORE touching any files in app/
     try:
-        _backup_current_code()
+        backup_dir = _backup_current_code()
+    except Exception as exc:
+        _write_log(f"ERROR during backup (app files untouched): {exc}")
+        PENDING_FILE_PATH.unlink(missing_ok=True)
+        _show_box(f"更新前备份失败，未修改原程序文件，将继续启动原版本：\n{exc}", 0x10)
+        return 0 if _launch_app(relaunch_args, boot_timeout_sec=5.0, kill_on_fail=False) else 1
+
+    # Step 2: Extract validated files over app/ with retry; roll back in-place on failure
+    try:
         root_resolved = PROJECT_ROOT.resolve()
         with zipfile.ZipFile(zip_path, "r") as zf:
             for info in zf.infolist():
@@ -281,15 +365,13 @@ def main(argv: list[str] | None = None) -> int:
                 dest = (root_resolved / norm).resolve()
                 if root_resolved not in dest.parents:
                     raise ValueError(f"Path escape blocked: {info.filename}")
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                with zf.open(info, "r") as src_fh, dest.open("wb") as dst_fh:
-                    shutil.copyfileobj(src_fh, dst_fh)
+                _write_stream_with_retry(zf, info, dest)
         _clear_pycaches(APP_DIR)
         _write_log(f"Extracted version {target_version} cleanly.")
     except Exception as exc:
         _write_log(f"ERROR during extraction, rolling back: {exc}")
         try:
-            _restore_backup_code()
+            _restore_backup_code(backup_dir)
         except Exception as rb_exc:
             _write_log(f"Rollback error: {rb_exc}")
         PENDING_FILE_PATH.unlink(missing_ok=True)
@@ -300,6 +382,7 @@ def main(argv: list[str] | None = None) -> int:
     if _launch_app(relaunch_args, boot_timeout_sec=6.0, kill_on_fail=True):
         PENDING_FILE_PATH.unlink(missing_ok=True)
         zip_path.unlink(missing_ok=True)
+        _prune_old_backups(keep_dir=backup_dir)
         try:
             UPDATES_DIR.mkdir(parents=True, exist_ok=True)
             (UPDATES_DIR / "last_updated.txt").write_text(target_version, encoding="utf-8")
@@ -310,7 +393,7 @@ def main(argv: list[str] | None = None) -> int:
 
     _write_log(f"ERROR: new version {target_version} failed to boot, triggering automatic rollback!")
     try:
-        _restore_backup_code()
+        _restore_backup_code(backup_dir)
     except Exception as rb_exc:
         _write_log(f"Rollback error: {rb_exc}")
     PENDING_FILE_PATH.unlink(missing_ok=True)

@@ -1792,6 +1792,41 @@ def test_updater_validation_bundle_and_pure_python_hot_update_and_rollback(tmp_p
     assert (sandbox / "data" / "ran_version.txt").read_text(encoding="utf-8").strip() == "2.0.0"
     assert user_cfg.read_text(encoding="utf-8") == '{"keep_me": true}'
 
+    # 5c. Regression for OneDrive/AV WinError 183: pre-existing legacy backup/src AND post-.boot_ok crash
+    legacy_bak_src = sandbox / "data" / "updates" / "backup" / "src"
+    legacy_bak_src.mkdir(parents=True, exist_ok=True)
+    # Also test post-.boot_ok crash (writes .boot_ok then exits rc=1 like ModuleNotFoundError) -> must rollback cleanly!
+    v4_crash_after_marker = (
+        "import sys\n"
+        "from pathlib import Path\n"
+        "root = Path(__file__).resolve().parent.parent\n"
+        "(root / 'logs').mkdir(exist_ok=True)\n"
+        "(root / 'logs' / '.boot_ok').write_text('early', encoding='utf-8')\n"
+        "sys.exit(1)\n"
+    )
+    v4_zip = sandbox / "data" / "updates" / "staged.zip"
+    with zipfile.ZipFile(v4_zip, "w") as zf:
+        zf.writestr("app/app.py", v4_crash_after_marker)
+        zf.writestr("app/src/version.py", 'APP_VERSION = "4.0.0"\n')
+        zf.writestr("app/src/extra_broken.py", "raise RuntimeError('bad')\n")
+    v4_sha = hashlib.sha256(v4_zip.read_bytes()).hexdigest()
+    (sandbox / "data" / "updates" / "pending.txt").write_text(
+        f"zip={v4_zip}\nsha256={v4_sha}\nversion=4.0.0\nargs=\n",
+        encoding="utf-8",
+    )
+    res_rb4 = subprocess.run(
+        [sys.executable, "-s", str(sandbox / "app" / "apply_update.py"), "0"],
+        cwd=str(sandbox),
+        env=env,
+        timeout=25,
+        check=False,
+    )
+    assert res_rb4.returncode == 0
+    assert 'APP_VERSION = "2.0.0"' in (sandbox / "app" / "src" / "version.py").read_text(encoding="utf-8")
+    assert not (sandbox / "app" / "src" / "extra_broken.py").exists()
+    assert (sandbox / "data" / "ran_version.txt").read_text(encoding="utf-8").strip() == "2.0.0"
+
+
 
 def test_configurable_log_max_total_mb_rotation_and_pruning(tmp_path: Path) -> None:
     from logging.handlers import RotatingFileHandler

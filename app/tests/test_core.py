@@ -2341,6 +2341,379 @@ def test_windows_dpi_awareness_and_hidpi_layout_scaling(tmp_path: Path) -> None:
     assert proc.returncode == 0, f"HiDPI probe failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
 
 
+def test_mobile_backoff_retry_and_post_browser_recovery(tmp_path: Path, monkeypatch) -> None:
+    """Transient RemoteDisconnected on mobile query/read backs off and auto-retries after browser phase."""
+    import http.client
+    from src.mobile_rewards import MobileProgress
+    from src.orchestrator import MOBILE_RETRY_BACKOFF_SECS, RewardsOrchestrator
+    import src.orchestrator as orch_mod
+    from src.pc_search import PcPointsProgress
+
+    store = StateStore(tmp_path / "mobile_recovery.db")
+    tok = TokenStore(tmp_path / "tok.bin")
+    cfg = AppConfig(
+        enable_pc_search=True,
+        enable_daily_set=False,
+        enable_more_activities=False,
+        enable_desktop_rewards=False,
+        enable_edge_browse_30min=False,
+        enable_instant_win=False,
+        enable_mobile_checkin=False,
+        enable_mobile_read=True,
+        pc_target_points_override=3,
+        mobile_read_target_count=2,
+        read_delay_min_sec=1,
+        read_delay_max_sec=1,
+    )
+
+    state = {
+        "gp_calls": 0,
+        "read_calls": 0,
+        "read_pts": 0,
+        "browser_started": 0,
+        "pc_done": False,
+    }
+    sleeps: list[float] = []
+
+    class FlakyMobileClient:
+        def __init__(self, *_a, **_kw) -> None:
+            pass
+
+        def has_token(self) -> bool:
+            return True
+
+        def get_progress(self) -> MobileProgress:
+            state["gp_calls"] += 1
+            # Initial query fails once with RemoteDisconnected, then succeeds on backoff retry
+            if state["gp_calls"] == 1:
+                raise http.client.RemoteDisconnected("Remote end closed connection without response")
+            return MobileProgress(
+                balance=5000 + state["read_pts"],
+                country="CN",
+                checkin_done=True,
+                read_points=state["read_pts"],
+                read_max_points=6,
+                read_points_per_article=3,
+                pc_points=3 if state["pc_done"] else 0,
+                pc_max_points=60,
+            )
+
+        def perform_single_read(self, offer_id: str = "", country: str = "CN"):
+            state["read_calls"] += 1
+            # 1st article succeeds immediately
+            if state["read_calls"] == 1:
+                state["read_pts"] = 3
+                return True, 3
+            # 2nd article drops all attempts during Phase 1 until browser finishes
+            if not state["pc_done"]:
+                raise http.client.RemoteDisconnected("Remote end closed connection without response")
+            # Post-browser Phase 3 auto-retry succeeds!
+            state["read_pts"] = 6
+            return True, 3
+
+    class FakePcBrowser:
+        def __init__(self, *_a, **_kw) -> None:
+            pass
+
+        def start(self):
+            state["browser_started"] += 1
+            return None
+
+        def ensure_bing_logged_in(self) -> None:
+            return None
+
+        def fetch_pc_points_progress(self) -> PcPointsProgress:
+            return PcPointsProgress(
+                current_points=3 if state["pc_done"] else 0,
+                max_points=60,
+                available_points=5003,
+                verified_from_api=True,
+            )
+
+        def perform_human_search(self, query: str, **_kw) -> None:
+            state["pc_done"] = True
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(orch_mod, "MobileRewardsClient", FlakyMobileClient)
+    monkeypatch.setattr(orch_mod, "EdgeBrowserSession", FakePcBrowser)
+
+    statuses: list[str] = []
+    orch = RewardsOrchestrator(
+        get_config=lambda: cfg,
+        state_store=store,
+        token_store=tok,
+        logger=logging.getLogger("test_mobile_recovery"),
+        on_snapshot=lambda s: statuses.append(s.status),
+        on_notify=lambda _t, _m: None,
+    )
+    monkeypatch.setattr(orch, "_interruptible_sleep", lambda sec, *_a, **_kw: sleeps.append(float(sec)))
+
+    orch._run_safe()
+
+    daily = store.get_daily_state()
+    assert state["browser_started"] == 1
+    assert daily.pc_points == 3
+    assert daily.mobile_read_points == 6
+    assert daily.mobile_read_count == 2
+    assert daily.completed is True
+    assert statuses[-1] == "COMPLETED"
+    # Verified escalating backoff delays (6s, 15s, 30s) were applied
+    for d in MOBILE_RETRY_BACKOFF_SECS:
+        assert d in sleeps
+
+
+def test_precheck_skips_browser_when_full_on_live_or_cached_day(tmp_path: Path, monkeypatch) -> None:
+    """Clicking start must pre-check points and never launch Edge when all browser tasks are full."""
+    import http.client
+    from src.mobile_rewards import DailySetCard, MobileProgress
+    from src.orchestrator import RewardsOrchestrator
+    import src.orchestrator as orch_mod
+    from src.token_store import OAuthTokenData
+
+    # Case A: PC-only config + valid OAuth token -> live DAPI pre-check sees 60/60, skips browser completely
+    store_a = StateStore(tmp_path / "precheck_a.db")
+    tok_a = TokenStore(tmp_path / "tok_a.bin")
+    tok_a.save(OAuthTokenData(access_token="at", refresh_token="rt", expires_at=9999999999.0))
+    cfg_a = AppConfig(
+        enable_pc_search=True,
+        enable_daily_set=False,
+        enable_more_activities=False,
+        enable_desktop_rewards=False,
+        enable_edge_browse_30min=False,
+        enable_instant_win=False,
+        enable_mobile_checkin=False,
+        enable_mobile_read=False,
+    )
+    launched_a = {"count": 0}
+
+    class FullPcDapiClient:
+        def __init__(self, *_a, **_kw) -> None:
+            pass
+
+        def has_token(self) -> bool:
+            return True
+
+        def get_progress(self) -> MobileProgress:
+            return MobileProgress(balance=9100, pc_points=60, pc_max_points=60, checkin_done=True)
+
+    class FailIfLaunchedBrowser:
+        def __init__(self, *_a, **_kw) -> None:
+            launched_a["count"] += 1
+
+        def start(self):
+            raise AssertionError("Browser must NOT be launched when scores are already full")
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(orch_mod, "MobileRewardsClient", FullPcDapiClient)
+    monkeypatch.setattr(orch_mod, "EdgeBrowserSession", FailIfLaunchedBrowser)
+    statuses_a: list[str] = []
+    orch_a = RewardsOrchestrator(
+        get_config=lambda: cfg_a,
+        state_store=store_a,
+        token_store=tok_a,
+        logger=logging.getLogger("test_precheck_a"),
+        on_snapshot=lambda s: statuses_a.append(s.status),
+        on_notify=lambda _t, _m: None,
+    )
+    monkeypatch.setattr(orch_a, "_interruptible_sleep", lambda *_a, **_kw: None)
+    orch_a._run_safe()
+    assert launched_a["count"] == 0
+    assert store_a.get_daily_state().pc_points == 60
+    assert store_a.get_daily_state().completed is True
+    assert statuses_a[-1] == "COMPLETED"
+
+    # Case B: Browser tasks already full in today's state, mobile read at 27/30, DAPI disconnects -> do NOT launch browser
+    store_b = StateStore(tmp_path / "precheck_b.db")
+    today = store_b.today_str()
+    store_b.update_daily_fields(
+        today,
+        pc_points=60,
+        pc_max_points=60,
+        daily_set_done=3,
+        daily_set_total=3,
+        daily_set_points=30,
+        daily_set_max_points=30,
+        more_act_done=3,
+        more_act_total=3,
+        more_act_points=15,
+        more_act_max_points=15,
+        desktop_rewards_done=True,
+        instant_win_done=True,
+        edge_browse_done=True,
+        mobile_checkin_done=True,
+        mobile_read_count=9,
+        mobile_read_points=27,
+        mobile_read_max_points=30,
+    )
+    cfg_b = AppConfig(
+        enable_pc_search=True,
+        enable_daily_set=True,
+        enable_more_activities=True,
+        enable_desktop_rewards=True,
+        enable_edge_browse_30min=True,
+        enable_instant_win=True,
+        enable_mobile_checkin=True,
+        enable_mobile_read=True,
+    )
+
+    class AlwaysDropClient:
+        def __init__(self, *_a, **_kw) -> None:
+            pass
+
+        def has_token(self) -> bool:
+            return True
+
+        def get_progress(self) -> MobileProgress:
+            raise http.client.RemoteDisconnected("Remote end closed connection without response")
+
+    monkeypatch.setattr(orch_mod, "MobileRewardsClient", AlwaysDropClient)
+    orch_b = RewardsOrchestrator(
+        get_config=lambda: cfg_b,
+        state_store=store_b,
+        token_store=tok_a,
+        logger=logging.getLogger("test_precheck_b"),
+        on_snapshot=lambda _s: None,
+        on_notify=lambda _t, _m: None,
+    )
+    monkeypatch.setattr(orch_b, "_interruptible_sleep", lambda *_a, **_kw: None)
+    orch_b._run_safe()
+    assert launched_a["count"] == 0
+
+    # Case C: Today's cached state was full, but live DAPI reveals 1 new More Activity card -> launches browser for cards ONLY (skips PC)
+    cards_ran = {"cards": 0, "pc_called": 0}
+
+    class NewCardDapiClient:
+        def __init__(self, *_a, **_kw) -> None:
+            pass
+
+        def has_token(self) -> bool:
+            return True
+
+        def get_progress(self) -> MobileProgress:
+            return MobileProgress(
+                balance=9109,
+                pc_points=60,
+                pc_max_points=60,
+                checkin_done=True,
+                read_points=30,
+                read_max_points=30,
+                daily_set_cards=[DailySetCard(offer_id="ds1", title="DS1", points=10, max_points=10, complete=True)],
+                more_activity_cards=[
+                    DailySetCard(offer_id="ma_new", title="新活动", points=0, max_points=10, complete=False, destination="https://cn.bing.com/")
+                ],
+            )
+
+    class CardsOnlyBrowser:
+        def __init__(self, *_a, **_kw) -> None:
+            pass
+
+        def start(self):
+            return None
+
+        def ensure_bing_logged_in(self) -> None:
+            return None
+
+        def complete_daily_set_cards(self, daily_cards, check_cancel=None, more_activity_cards=None) -> None:
+            cards_ran["cards"] += len(more_activity_cards or [])
+
+        def fetch_pc_points_progress(self):
+            cards_ran["pc_called"] += 1
+            raise AssertionError("PC phase must NOT run when pc_already_full is True")
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(orch_mod, "MobileRewardsClient", NewCardDapiClient)
+    monkeypatch.setattr(orch_mod, "EdgeBrowserSession", CardsOnlyBrowser)
+    orch_c = RewardsOrchestrator(
+        get_config=lambda: cfg_b,
+        state_store=store_b,
+        token_store=tok_a,
+        logger=logging.getLogger("test_precheck_c"),
+        on_snapshot=lambda _s: None,
+        on_notify=lambda _t, _m: None,
+    )
+    monkeypatch.setattr(orch_c, "_interruptible_sleep", lambda *_a, **_kw: None)
+    orch_c._run_safe()
+    assert cards_ran["cards"] == 1
+    assert cards_ran["pc_called"] == 0
+
+
+def test_is_running_clears_before_finished_callback_so_ui_stops_cleanly(tmp_path: Path, monkeypatch) -> None:
+    """When a run completes quickly (e.g. already full), is_running() & running_counts() must be idle inside on_finished."""
+    import threading
+    from src.account_store import AccountStore, DEFAULT_ACCOUNT_ID
+    from src.mobile_rewards import MobileProgress
+    from src.multi_manager import MultiAccountManager
+    import src.orchestrator as orch_mod
+    from src.token_store import OAuthTokenData
+
+    cfg = AppConfig(
+        enable_pc_search=True,
+        enable_daily_set=False,
+        enable_more_activities=False,
+        enable_desktop_rewards=False,
+        enable_edge_browse_30min=False,
+        enable_instant_win=False,
+        enable_mobile_checkin=False,
+        enable_mobile_read=False,
+    )
+
+    class InstantFullClient:
+        def __init__(self, *_a, **_kw) -> None:
+            pass
+
+        def has_token(self) -> bool:
+            return True
+
+        def get_progress(self) -> MobileProgress:
+            return MobileProgress(balance=9109, pc_points=60, pc_max_points=60, checkin_done=True)
+
+    monkeypatch.setattr(orch_mod, "MobileRewardsClient", InstantFullClient)
+
+    acc_store = AccountStore(tmp_path)
+    rt_tok = TokenStore(acc_store.get_paths(DEFAULT_ACCOUNT_ID).token_path)
+    rt_tok.save(OAuthTokenData(access_token="at", refresh_token="rt", expires_at=9999999999.0))
+
+    observed: list[tuple[int, int, bool, bool]] = []
+    done_evt = threading.Event()
+    mgr_holder: dict[str, MultiAccountManager] = {}
+
+    def _on_accounts_changed() -> None:
+        m = mgr_holder.get("mgr")
+        if m is None:
+            return
+        rt = m.get_runtime(DEFAULT_ACCOUNT_ID)
+        assert rt is not None
+        active, queued, _total = m.running_counts()
+        busy = m.is_account_busy(DEFAULT_ACCOUNT_ID)
+        running = rt.orchestrator.is_running()
+        observed.append((active, queued, busy, running))
+        if rt.orchestrator.get_snapshot().status == "COMPLETED" and active == 0 and not busy and not running:
+            done_evt.set()
+
+    mgr = MultiAccountManager(
+        account_store=acc_store,
+        get_global_config=lambda: cfg,
+        logger=logging.getLogger("test_stop_clean"),
+        on_account_snapshot=lambda _aid, _s: None,
+        on_accounts_changed=_on_accounts_changed,
+    )
+    mgr_holder["mgr"] = mgr
+    try:
+        assert mgr.start_all_enabled() == 1
+        assert done_evt.wait(timeout=5.0), f"UI never saw idle state after completion! observed={observed}"
+        assert observed[-1] == (0, 0, False, False)
+    finally:
+        mgr.shutdown(timeout=2.0)
+
+
+
+
 
 
 

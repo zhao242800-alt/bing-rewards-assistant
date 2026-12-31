@@ -34,6 +34,8 @@ from .query_provider import QueryProvider
 from .state_store import DailyState, StateStore
 from .token_store import TokenStore
 
+MOBILE_RETRY_BACKOFF_SECS = (6.0, 15.0, 30.0)
+
 
 class _AccountNeedsAttentionError(Exception):
     """Internal control-flow error used in batch mode to skip an account without blocking the queue."""
@@ -141,6 +143,7 @@ class RewardsOrchestrator:
         self._refresh_lock = threading.Lock()
         self._manual_browser_busy = False
         self._worker: threading.Thread | None = None
+        self._worker_running = False
         self._stop_event = threading.Event()
         self._pause_event = threading.Event()  # set = paused
         self._intervention_event = threading.Event()  # set = user acknowledged/resolved
@@ -250,7 +253,8 @@ class RewardsOrchestrator:
         self._on_instant_win_prize = callback
 
     def is_running(self) -> bool:
-        return self._worker is not None and self._worker.is_alive()
+        worker = self._worker
+        return bool(self._worker_running and worker is not None and worker.is_alive())
 
     def start(
         self,
@@ -263,6 +267,13 @@ class RewardsOrchestrator:
         with self._browser_op_lock:
             if self.is_running():
                 return False
+            prev_worker = self._worker
+            if (
+                prev_worker is not None
+                and prev_worker.is_alive()
+                and prev_worker is not threading.current_thread()
+            ):
+                prev_worker.join(timeout=0.5)
             if self._manual_browser_busy:
                 self.logger.warning("手动登录或 OAuth 授权浏览器仍在打开，请先关闭后再开始任务。")
                 return False
@@ -274,6 +285,7 @@ class RewardsOrchestrator:
             self._pause_event.clear()
             self._intervention_event.clear()
             self._skip_mobile_flag = False
+            self._worker_running = True
             thread_name = f"RewardsWorker-{self.account_id}" if self.account_id else "RewardsWorker"
             self._worker = threading.Thread(target=self._run_safe, name=thread_name, daemon=True)
             self._worker.start()
@@ -420,9 +432,13 @@ class RewardsOrchestrator:
         """Query live balance, PC search, Daily Set, mobile check-in, and reading progress."""
 
         def _worker() -> None:
+            if self.is_running():
+                return
             if not self._refresh_lock.acquire(blocking=False):
                 return
             try:
+                if self.is_running():
+                    return
                 cfg = self._get_config()
                 client = self._create_mobile_client(cfg)
                 if not client.has_token():
@@ -797,34 +813,44 @@ class RewardsOrchestrator:
                 self._emit_snapshot(status="RUNNING", status_detail="正在校验账户独立代理连通性...")
                 ensure_proxy_ready(proxy_url)
 
-            # Phase 1: Mobile daily check-in & 10 article reads (also snapshots Daily Set, More Activities & PC status)
+            # Phase 1: Pre-check real-time points & run Mobile daily check-in / 10 article reads BEFORE launching Edge
             daily_set_cards = []
             more_activity_cards = []
             dapi_refreshed = False
-            if (
-                cfg.enable_mobile_checkin
-                or cfg.enable_mobile_read
-                or cfg.enable_daily_set
-                or cfg.enable_more_activities
-            ):
-                daily_set_cards, more_activity_cards, dapi_refreshed = self._run_mobile_phase(cfg, daily)
-
-            # Phase 2: Daily Set + More Activities + Desktop Rewards App + PC Search + Instant Win + Edge 30-Min
-            if (
+            has_browser_tasks = (
                 cfg.enable_daily_set
                 or cfg.enable_more_activities
                 or cfg.enable_desktop_rewards
                 or cfg.enable_pc_search
                 or cfg.enable_instant_win
                 or cfg.enable_edge_browse_30min
+            )
+            if (
+                cfg.enable_mobile_checkin
+                or cfg.enable_mobile_read
+                or cfg.enable_daily_set
+                or cfg.enable_more_activities
+                or (has_browser_tasks and self.token_store.is_valid_stored())
             ):
-                self._run_browser_phases(
+                daily_set_cards, more_activity_cards, dapi_refreshed = self._run_mobile_phase(cfg, daily)
+
+            # Phase 2: Daily Set + More Activities + Desktop Rewards App + PC Search + Instant Win + Edge 30-Min
+            browser_launched = False
+            if has_browser_tasks:
+                browser_launched = self._run_browser_phases(
                     cfg,
                     daily,
                     daily_set_cards,
                     more_activity_cards,
                     dapi_refreshed=dapi_refreshed,
                 )
+
+            # Phase 3: Auto-retry incomplete mobile tasks after browser phase finishes (recovers from transient drops)
+            daily = self.state_store.get_daily_state(daily.day)
+            if browser_launched and self._is_mobile_incomplete(cfg, daily):
+                self.logger.info("浏览器阶段已结束，检测到移动端任务尚未全部完成，自动补跑一次移动端任务...")
+                self._run_mobile_phase(cfg, daily, is_retry_pass=True)
+                daily = self.state_store.get_daily_state(daily.day)
 
             # Check overall completion (re-sync once from DAPI if card status looks stale after timeout)
             daily = self.state_store.get_daily_state(daily.day)
@@ -969,6 +995,8 @@ class RewardsOrchestrator:
             if self._browser is not None:
                 self._browser.close()
                 self._browser = None
+            with self._browser_op_lock:
+                self._worker_running = False
             finished_cb = self._on_run_finished
             self._on_run_finished = None
             if finished_cb is not None:
@@ -1018,10 +1046,53 @@ class RewardsOrchestrator:
             more_act_max_points=daily.more_act_max_points,
         )
 
-    def _run_mobile_phase(self, cfg: AppConfig, daily: DailyState):
+    def _is_mobile_incomplete(self, cfg: AppConfig, daily: DailyState) -> bool:
+        """Return True if any enabled mobile task still has remaining points/check-in today."""
+        if self._skip_mobile_flag:
+            return False
+        checkin_pending = cfg.enable_mobile_checkin and not daily.mobile_checkin_done
+        read_pending = (
+            cfg.enable_mobile_read
+            and daily.mobile_read_count < cfg.mobile_read_target_count
+            and daily.mobile_read_points < daily.mobile_read_max_points
+        )
+        return checkin_pending or read_pending
+
+    def _fetch_mobile_progress_with_retry(
+        self,
+        client: MobileRewardsClient,
+        context_label: str,
+        max_attempts: int = 3,
+    ):
+        """Fetch /dapi/me with exponential backoff on transient network drops."""
+        attempts = max(1, int(max_attempts))
+        for attempt in range(attempts):
+            self._check_control()
+            try:
+                return client.get_progress()
+            except TRANSIENT_HTTP_EXCEPTIONS as exc:
+                if attempt + 1 >= attempts:
+                    raise
+                delay = MOBILE_RETRY_BACKOFF_SECS[min(attempt, len(MOBILE_RETRY_BACKOFF_SECS) - 1)]
+                self.logger.warning(
+                    "%s连接波动 (%s)，%.0f 秒后进行第 %d/%d 次重试...",
+                    context_label,
+                    exc,
+                    delay,
+                    attempt + 2,
+                    attempts,
+                )
+                self._emit_snapshot(
+                    status="RUNNING",
+                    status_detail=f"微软接口连接波动，{int(delay)} 秒后重试查询...",
+                )
+                self._interruptible_sleep(delay)
+        raise RuntimeError("Unreachable progress retry state")
+
+    def _run_mobile_phase(self, cfg: AppConfig, daily: DailyState, *, is_retry_pass: bool = False):
         client = self._create_mobile_client(cfg, stop_event=self._stop_event)
 
-        # If only daily_set/more_activities is enabled and OAuth isn't set up, don't block on OAuth
+        # If mobile tasks are disabled and OAuth isn't set up, don't block on OAuth
         need_oauth = cfg.enable_mobile_checkin or cfg.enable_mobile_read
         if not need_oauth and not client.has_token():
             return [], [], False
@@ -1032,14 +1103,31 @@ class RewardsOrchestrator:
                 self.logger.info("已按用户要求跳过本次移动端任务。")
                 return [], [], False
             try:
-                self._emit_snapshot(status="RUNNING", status_detail="正在查询实时积分与每日任务状态...")
+                self._emit_snapshot(
+                    status="RUNNING",
+                    status_detail=(
+                        "正在补跑移动端任务并复查实时积分..."
+                        if is_retry_pass
+                        else "正在检测实时积分与今日任务完成状态..."
+                    ),
+                )
                 try:
-                    prog = client.get_progress()
-                except TRANSIENT_HTTP_EXCEPTIONS as exc:
-                    self.logger.warning(
-                        "移动端进度查询网络超时或波动 (%s)，先跳过移动端阶段，继续执行后续 PC/卡片任务。",
-                        exc,
+                    prog = self._fetch_mobile_progress_with_retry(
+                        client,
+                        "补跑移动端进度查询" if is_retry_pass else "实时积分进度查询",
+                        max_attempts=3,
                     )
+                except TRANSIENT_HTTP_EXCEPTIONS as exc:
+                    if is_retry_pass:
+                        self.logger.warning(
+                            "移动端自动补跑查询仍遇网络波动 (%s)，保留当前进度。",
+                            exc,
+                        )
+                    else:
+                        self.logger.warning(
+                            "移动端进度查询连续重试仍遇网络波动 (%s)，先继续检测/执行后续 PC/卡片任务（结束前会自动再补跑）。",
+                            exc,
+                        )
                     return [], [], False
                 daily.mobile_checkin_done = prog.checkin_done
                 daily.mobile_read_count = prog.read_count
@@ -1117,18 +1205,55 @@ class RewardsOrchestrator:
                     else:
                         self._emit_snapshot(status="RUNNING", status_detail="正在执行移动端每日签到...")
                         before_balance = prog.balance
-                        try:
-                            ok, pts = client.perform_daily_checkin(country=prog.country)
-                        except TRANSIENT_HTTP_EXCEPTIONS as exc:
-                            ok, pts = False, 0
-                            self.logger.warning("移动端每日签到请求网络超时 (%s)，继续执行后续任务。", exc)
+                        ok, pts = False, 0
                         verified_done = False
-                        verified_pts = pts
+                        verified_pts = 0
                         verified_streak = prog.checkin_streak
                         verified_balance = before_balance
 
-                        if ok and pts > 0:
+                        checkin_max_attempts = 3
+                        for ci_attempt in range(checkin_max_attempts):
+                            self._check_control()
+                            try:
+                                ok, pts = client.perform_daily_checkin(country=prog.country)
+                                break
+                            except TRANSIENT_HTTP_EXCEPTIONS as exc:
+                                ok, pts = False, 0
+                                if ci_attempt + 1 < checkin_max_attempts:
+                                    delay = MOBILE_RETRY_BACKOFF_SECS[
+                                        min(ci_attempt, len(MOBILE_RETRY_BACKOFF_SECS) - 1)
+                                    ]
+                                    self.logger.warning(
+                                        "移动端每日签到连接波动 (%s)，%.0f 秒后重试 (%d/%d)...",
+                                        exc,
+                                        delay,
+                                        ci_attempt + 2,
+                                        checkin_max_attempts,
+                                    )
+                                    self._interruptible_sleep(delay)
+                                    try:
+                                        fresh = client.get_progress()
+                                        if fresh.checkin_done:
+                                            verified_done = True
+                                            verified_pts = max(
+                                                fresh.checkin_points_today,
+                                                max(0, fresh.balance - before_balance),
+                                            )
+                                            verified_streak = fresh.checkin_streak
+                                            verified_balance = fresh.balance
+                                            break
+                                    except Exception:
+                                        pass
+                                else:
+                                    self.logger.warning(
+                                        "移动端每日签到连续 %d 次网络波动 (%s)，先继续执行后续任务。",
+                                        checkin_max_attempts,
+                                        exc,
+                                    )
+
+                        if not verified_done and ok and pts > 0:
                             verified_done = True
+                            verified_pts = pts
                             verified_balance = before_balance + pts
                             try:
                                 self._interruptible_sleep(1.5)
@@ -1138,7 +1263,7 @@ class RewardsOrchestrator:
                                     verified_streak = fresh.checkin_streak
                             except Exception:
                                 pass
-                        elif ok:
+                        elif not verified_done and ok:
                             # HTTP 200 with +0 points: re-query /dapi/me to verify whether Microsoft actually credited it
                             try:
                                 self._interruptible_sleep(2.0)
@@ -1196,6 +1321,7 @@ class RewardsOrchestrator:
                         )
                         stagnant_reads = 0
                         network_errors = 0
+                        max_network_errors = len(MOBILE_RETRY_BACKOFF_SECS) + 1
                         while (
                             daily.mobile_read_count < target_reads
                             and daily.mobile_read_points < daily.mobile_read_max_points
@@ -1213,13 +1339,32 @@ class RewardsOrchestrator:
                                 )
                             except TRANSIENT_HTTP_EXCEPTIONS as exc:
                                 network_errors += 1
+                                if network_errors >= max_network_errors:
+                                    self.logger.warning(
+                                        "移动端阅读连续 %d 次网络波动 (%s)，先保留当前进度 (%d/%d分)%s。",
+                                        network_errors,
+                                        exc,
+                                        daily.mobile_read_points,
+                                        daily.mobile_read_max_points,
+                                        "" if is_retry_pass else "并继续执行后续任务（结束前会自动再补跑）",
+                                    )
+                                    break
+                                backoff = MOBILE_RETRY_BACKOFF_SECS[
+                                    min(network_errors - 1, len(MOBILE_RETRY_BACKOFF_SECS) - 1)
+                                ]
                                 self.logger.warning(
-                                    "移动端第 %d 篇阅读请求网络超时 (%s)，等待后复查服务端进度 (%d/3)...",
+                                    "移动端第 %d 篇阅读请求连接波动 (%s)，退避 %.0f 秒后复查服务端进度 (%d/%d)...",
                                     next_idx,
                                     exc,
+                                    backoff,
                                     network_errors,
+                                    max_network_errors - 1,
                                 )
-                                self._interruptible_sleep(4.0)
+                                self._emit_snapshot(
+                                    status="RUNNING",
+                                    status_detail=f"移动端阅读连接波动，等待 {int(backoff)} 秒后重试...",
+                                )
+                                self._interruptible_sleep(backoff)
                                 try:
                                     fresh = client.get_progress()
                                     if fresh.read_points > daily.mobile_read_points:
@@ -1239,13 +1384,6 @@ class RewardsOrchestrator:
                                         )
                                 except Exception:
                                     pass
-                                if network_errors >= 3:
-                                    self.logger.warning(
-                                        "移动端阅读连续 3 次网络超时，先保留当前进度 (%d/%d分) 并继续执行后续 PC/卡片任务。",
-                                        daily.mobile_read_points,
-                                        daily.mobile_read_max_points,
-                                    )
-                                    break
                                 continue
                             if ok and pts > 0:
                                 network_errors = 0
@@ -1272,19 +1410,27 @@ class RewardsOrchestrator:
                                     network_errors = 0
                                 except TRANSIENT_HTTP_EXCEPTIONS as exc:
                                     network_errors += 1
-                                    self.logger.warning(
-                                        "移动端阅读复查服务端进度超时 (%s) (%d/3)...",
-                                        exc,
-                                        network_errors,
-                                    )
-                                    if network_errors >= 3:
+                                    if network_errors >= max_network_errors:
                                         self.logger.warning(
-                                            "移动端阅读连续 3 次网络超时，先保留当前进度 (%d/%d分) 并继续执行后续 PC/卡片任务。",
+                                            "移动端阅读连续 %d 次网络波动 (%s)，先保留当前进度 (%d/%d分)%s。",
+                                            network_errors,
+                                            exc,
                                             daily.mobile_read_points,
                                             daily.mobile_read_max_points,
+                                            "" if is_retry_pass else "并继续执行后续任务（结束前会自动再补跑）",
                                         )
                                         break
-                                    self._interruptible_sleep(4.0)
+                                    backoff = MOBILE_RETRY_BACKOFF_SECS[
+                                        min(network_errors - 1, len(MOBILE_RETRY_BACKOFF_SECS) - 1)
+                                    ]
+                                    self.logger.warning(
+                                        "移动端阅读复查服务端进度波动 (%s)，退避 %.0f 秒后重试 (%d/%d)...",
+                                        exc,
+                                        backoff,
+                                        network_errors,
+                                        max_network_errors - 1,
+                                    )
+                                    self._interruptible_sleep(backoff)
                                     continue
                                 if fresh.read_points > daily.mobile_read_points:
                                     stagnant_reads = 0
@@ -1350,8 +1496,11 @@ class RewardsOrchestrator:
         daily_set_cards: list,
         more_activity_cards: list,
         dapi_refreshed: bool = False,
-    ) -> None:
-        """Run Daily Set, More Activities, and PC Search in one Edge session, skipping Edge if already full."""
+    ) -> bool:
+        """Run Daily Set, More Activities, and PC Search in one Edge session, skipping Edge if already full.
+
+        Returns True if the Edge browser was launched, False if skipped because all scores/tasks are already full.
+        """
         pending_daily = [c for c in daily_set_cards if not c.complete] if cfg.enable_daily_set else []
         pending_more = (
             [c for c in more_activity_cards if not c.complete] if cfg.enable_more_activities else []
@@ -1359,16 +1508,25 @@ class RewardsOrchestrator:
         pc_target_preview = self._compute_pc_target(cfg, daily, daily.pc_max_points)
         pc_already_full = (
             (not cfg.enable_pc_search)
-            or (dapi_refreshed and daily.pc_points >= pc_target_preview)
+            or (daily.pc_points >= pc_target_preview)
         )
-        daily_set_already_full = (
-            (not cfg.enable_daily_set)
-            or (dapi_refreshed and bool(daily_set_cards) and not pending_daily)
-        )
-        more_act_already_full = (
-            (not cfg.enable_more_activities)
-            or (dapi_refreshed and not pending_more)
-        )
+        if not cfg.enable_daily_set:
+            daily_set_already_full = True
+        elif dapi_refreshed:
+            daily_set_already_full = (
+                (bool(daily_set_cards) and not pending_daily)
+                or (not daily_set_cards and daily.daily_set_total > 0 and daily.daily_set_done >= daily.daily_set_total)
+            )
+        else:
+            daily_set_already_full = daily.daily_set_total > 0 and daily.daily_set_done >= daily.daily_set_total
+
+        if not cfg.enable_more_activities:
+            more_act_already_full = True
+        elif dapi_refreshed:
+            more_act_already_full = not pending_more
+        else:
+            more_act_already_full = daily.more_act_total > 0 and daily.more_act_done >= daily.more_act_total
+
         desktop_already_done = (not cfg.enable_desktop_rewards) or daily.desktop_rewards_done
         instant_win_already_done = (not cfg.enable_instant_win) or daily.instant_win_done
 
@@ -1387,6 +1545,7 @@ class RewardsOrchestrator:
             and instant_win_already_done
             and edge_browse_already_done
         ):
+            src_hint = "实时接口" if dapi_refreshed else "今日已记录进度"
             if cfg.enable_daily_set:
                 self.logger.info(
                     "每日任务卡片今日已全部完成 (%d/%d 项，%d/%d 分)。",
@@ -1405,7 +1564,7 @@ class RewardsOrchestrator:
                 )
             if cfg.enable_pc_search:
                 self.logger.info(
-                    "今日 PC 搜索积分已达目标 (%d/%d 分)，无需启动浏览器。",
+                    "今日 PC 搜索积分已达目标 (%d/%d 分)。",
                     daily.pc_points,
                     pc_target_preview,
                 )
@@ -1417,7 +1576,26 @@ class RewardsOrchestrator:
                     daily.edge_browse_seconds // 60,
                     cfg.edge_browse_target_minutes,
                 )
-            return
+            self.logger.info("启动浏览器前分数检测（%s）：所有浏览器侧任务分数均已拿满，无需启动浏览器。", src_hint)
+            return False
+
+        pending_labels: list[str] = []
+        if not pc_already_full:
+            pending_labels.append(f"PC搜索({daily.pc_points}/{pc_target_preview}分)")
+        if not daily_set_already_full:
+            pending_labels.append(f"每日任务({daily.daily_set_done}/{daily.daily_set_total}项)")
+        if not more_act_already_full:
+            pending_labels.append(f"更多活动({daily.more_act_done}/{daily.more_act_total}项)")
+        if not desktop_already_done:
+            pending_labels.append("桌面端任务")
+        if not instant_win_already_done:
+            pending_labels.append("每日免费抽奖")
+        if not edge_browse_already_done:
+            pending_labels.append(f"Edge浏览({daily.edge_browse_seconds // 60}/{cfg.edge_browse_target_minutes}分钟)")
+        self.logger.info(
+            "启动浏览器前分数检测：存在未拿满项 [%s]，准备启动专属 Edge 浏览器。",
+            "、".join(pending_labels),
+        )
 
         self._browser = self._create_browser(cfg)
         while True:
@@ -1440,7 +1618,7 @@ class RewardsOrchestrator:
         if cfg.enable_desktop_rewards and not daily.desktop_rewards_done:
             self._run_desktop_rewards_step(daily)
 
-        if cfg.enable_pc_search:
+        if cfg.enable_pc_search and not pc_already_full:
             self._run_pc_phase(cfg, daily)
 
         if cfg.enable_instant_win and not daily.instant_win_done:
@@ -1448,6 +1626,7 @@ class RewardsOrchestrator:
 
         if cfg.enable_edge_browse_30min and not daily.edge_browse_done:
             self._run_edge_browse_topup_step(cfg, daily)
+        return True
 
     def _run_instant_win_step(self, daily: DailyState) -> None:
         assert self._browser is not None
